@@ -23,7 +23,8 @@ revolutionary new technology that turns any image into obama
 ### Building from source
 
 1. Install [Rust](https://www.rust-lang.org/tools/install)
-2. Run `cargo run --release` in the project folder
+2. Unpack ffmpeg to /FFmpeg/
+3. Run `cargo run --release` in the project folder
 
 #### Running the web version locally
 1. Install [Rust](https://www.rust-lang.org/tools/install)

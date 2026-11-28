@@ -20,6 +20,16 @@ use crate::{
 /// lower is clamped to ~10 fps by browsers). The live preview is interpolated between physics
 /// steps, and so are the gif frames, so the motion matches the app.
 pub const GIF_FRAMERATE: u32 = 50;
+/// Video export runs at the app's own refresh rate.
+pub const VIDEO_FRAMERATE: u32 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Gif,
+    /// Lossless-quality H.264 mp4 made by piping the app's exact RGBA frames into `ffmpeg`
+    /// (native builds only).
+    Video,
+}
 pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
 /// Default morph length (also the default gif length): about the old 140 frames
 pub const MORPH_DEFAULT_SECONDS: f32 = 11.0;
@@ -79,6 +89,84 @@ fn spawn_worker(mut encoder: gif::Encoder<Vec<u8>>, size: (u32, u32)) -> Encoder
         encoder.into_inner().map_err(|e| e.to_string())
     });
     EncoderWorker { tx, handle }
+}
+
+/// Finds ffmpeg: a `FFmpeg` folder in the root folder (working directory, or next to / above the
+/// executable, e.g. when running from `target/release`), then the system PATH.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_ffmpeg() -> std::ffi::OsString {
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    if let Ok(path) = std::env::current_exe() {
+        roots.extend(path.ancestors().skip(1).take(4).map(|p| p.to_path_buf()));
+    }
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))); // project root
+    for root in roots {
+        for dir in ["FFmpeg", "ffmpeg"] {
+            for sub in ["", "bin"] {
+                let candidate = root.join(dir).join(sub).join(exe);
+                if candidate.is_file() {
+                    return candidate.into_os_string();
+                }
+            }
+        }
+    }
+    "ffmpeg".into() // system PATH
+}
+
+/// Streams raw RGBA frames into an `ffmpeg` process that writes the mp4.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_video_worker(
+    size: (u32, u32),
+    fps: u32,
+    path: &std::path::Path,
+) -> Result<EncoderWorker, String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(find_ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+        .arg("-s")
+        .arg(format!("{}x{}", size.0, size.1))
+        .arg("-r")
+        .arg(fps.to_string())
+        .args(["-i", "-"])
+        // keep every pixel: only crop a stray odd row/column (yuv420 needs even sizes);
+        // bt709 so colours look the same in players as in the app
+        .args([
+            "-vf",
+            "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        ])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "12"])
+        .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!("could not start ffmpeg ({e}). Put ffmpeg in a 'FFmpeg' folder in the root folder, or install it on your PATH")
+        })?;
+    let mut stdin = child.stdin.take().ok_or("no ffmpeg stdin")?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+    let handle = std::thread::spawn(move || {
+        for frame in rx {
+            if stdin.write_all(&frame).is_err() {
+                return Err("ffmpeg stopped unexpectedly".to_string());
+            }
+        }
+        drop(stdin); // end of input: ffmpeg finalises the file
+        match child.wait() {
+            Ok(st) if st.success() => Ok(Vec::new()),
+            Ok(st) => Err(format!("ffmpeg failed ({st})")),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    Ok(EncoderWorker { tx, handle })
 }
 
 // ---------------------------------------------------------------- GPU quantizer (native)
@@ -285,6 +373,12 @@ pub struct GifRecorder {
     /// Longest side of a saved gif. Defaults to the app's own canvas resolution, so the gif is
     /// pixel-for-pixel what the preview renders.
     pub resolution: u32,
+    pub format: ExportFormat,
+    #[cfg(not(target_arch = "wasm32"))]
+    video_path: Option<PathBuf>,
+    /// A frame the encoder queue had no room for yet (the UI thread must never block on it)
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<Vec<u8>>,
     /// Positions one physics step before `seeds`, for blending between steps like the preview
     pub prev_seeds: Vec<SeedPos>,
     written: u32,         // frames handed to the encoder
@@ -310,6 +404,11 @@ impl GifRecorder {
             size: (crate::app::DEFAULT_RESOLUTION, crate::app::DEFAULT_RESOLUTION),
             frame_count: 0,
             resolution: crate::app::DEFAULT_RESOLUTION,
+            format: ExportFormat::Gif,
+            #[cfg(not(target_arch = "wasm32"))]
+            video_path: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending: None,
             prev_seeds: Vec::new(),
             written: 0,
             inflight: VecDeque::new(),
@@ -334,15 +433,22 @@ impl GifRecorder {
 
     /// The gif lasts as long as the preview does: `morph_secs` per `MORPH_STEPS` steps, plus the
     /// settle steps at the same speed.
+    pub fn fps(&self) -> u32 {
+        match self.format {
+            ExportFormat::Gif => GIF_FRAMERATE,
+            ExportFormat::Video => VIDEO_FRAMERATE,
+        }
+    }
+
     pub fn target_frames(&self) -> u32 {
         let secs = self.morph_secs.max(0.05) as f64 * Self::TOTAL_STEPS as f64 / MORPH_STEPS as f64;
-        ((secs * GIF_FRAMERATE as f64).round() as u32).max(2)
+        ((secs * self.fps() as f64).round() as u32).max(2)
     }
 
     /// Fractional physics step shown by gif frame `frame` (same pacing as the live preview).
     pub fn step_position(&self, frame: u32) -> f64 {
         let steps_per_frame =
-            MORPH_STEPS as f64 / (self.morph_secs.max(0.05) as f64 * GIF_FRAMERATE as f64);
+            MORPH_STEPS as f64 / (self.morph_secs.max(0.05) as f64 * self.fps() as f64);
         (frame as f64 * steps_per_frame).min(Self::TOTAL_STEPS as f64)
     }
 
@@ -355,23 +461,66 @@ impl GifRecorder {
         self.is_recording()
             && self.frame_count < self.target_frames()
             && self.inflight.len() < MAX_INFLIGHT
+            && self.has_no_pending()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_no_pending(&self) -> bool {
+        self.pending.is_none()
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn has_no_pending(&self) -> bool {
+        true
     }
 
     pub fn is_done(&self) -> bool {
-        self.inflight.is_empty() && self.frame_count >= self.target_frames()
+        self.inflight.is_empty()
+            && self.has_no_pending()
+            && self.frame_count >= self.target_frames()
     }
 
     /// Hand finished GPU readbacks to the encoder. Call once per UI frame.
     pub fn pump(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(frame) = self.pending.take() {
+            self.submit_frame(frame)?;
+            if self.pending.is_some() {
+                return Ok(()); // encoder still busy
+            }
+        }
         while let Some(front) = self.inflight.front() {
             if !front.ready.load(Ordering::Acquire) {
                 break;
             }
             let inflight = self.inflight.pop_front().unwrap();
-            let indices = self.read_indices(&inflight);
-            self.submit_frame(indices)?;
+            let data = if self.format == ExportFormat::Video {
+                self.read_rgba(&inflight)
+            } else {
+                self.read_indices(&inflight)
+            };
+            self.submit_frame(data)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.pending.is_some() {
+                break; // encoder queue is full; resume next UI frame
+            }
         }
         Ok(())
+    }
+
+    /// Tightly packed RGBA, exactly the pixels of the colour texture (video export)
+    fn read_rgba(&self, inflight: &InFlight) -> Vec<u8> {
+        let w = self.size.0 as usize;
+        let h = self.size.1 as usize;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded = (w * 4).div_ceil(align) * align;
+        let mapped = inflight.buffer.slice(..).get_mapped_range();
+        let mut v = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            v.extend_from_slice(&mapped[y * padded..y * padded + w * 4]);
+        }
+        drop(mapped);
+        inflight.buffer.unmap();
+        v
     }
 
     fn read_indices(&self, inflight: &InFlight) -> Vec<u8> {
@@ -399,11 +548,14 @@ impl GifRecorder {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn submit_frame(&mut self, indices: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc::TrySendError;
         let tx = self.worker.as_ref().ok_or("No encoder")?.tx.clone();
-        if tx.send(indices).is_err() {
-            return Err(self.take_worker_error().into());
+        match tx.try_send(indices) {
+            Ok(()) => self.written += 1,
+            // encoder is behind: keep the frame and retry next UI frame instead of blocking
+            Err(TrySendError::Full(frame)) => self.pending = Some(frame),
+            Err(TrySendError::Disconnected(_)) => return Err(self.take_worker_error().into()),
         }
-        self.written += 1;
         Ok(())
     }
 
@@ -438,8 +590,31 @@ impl GifRecorder {
         &mut self,
         active_colors: &[SeedColor],
         size: (u32, u32),
+        name: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.size = size;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.format == ExportFormat::Video {
+            let path = rfd::FileDialog::new()
+                .set_title("save video")
+                .add_filter("mp4 video", &["mp4"])
+                .set_file_name(format!("{}.mp4", name))
+                .save_file()
+                .ok_or("cancelled")?;
+            self.worker = Some(spawn_video_worker(size, VIDEO_FRAMERATE, &path)?);
+            self.video_path = Some(path);
+            self.pending = None;
+            self.encoder = None;
+            self.palette = None;
+            self.gpu = None;
+            self.frame_count = 0;
+            self.written = 0;
+            self.prev_seeds.clear();
+            self.inflight.clear();
+            self.status = GifStatus::Recording;
+            return Ok(());
+        }
+        let _ = name;
         let colors = active_colors
             .iter()
             .flat_map(|s| {
@@ -500,6 +675,15 @@ impl GifRecorder {
 
     pub fn finish(&mut self, name: String) -> bool {
         let data = self.finish_encoder();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.format == ExportFormat::Video {
+            match (data, self.video_path.take()) {
+                (Ok(_), Some(path)) => self.status = GifStatus::Complete(path),
+                (Err(e), _) => self.status = GifStatus::Error(e),
+                _ => self.status = GifStatus::Error("video path missing".into()),
+            }
+            return true;
+        }
         match (self.status.clone(), data) {
             (GifStatus::Recording, Ok(data)) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -557,6 +741,7 @@ impl GifRecorder {
         {
             self.worker = None;
             self.gpu = None;
+            self.pending = None;
         }
         self.id += 1;
     }
@@ -581,6 +766,9 @@ impl ObamifyApp {
         queue: &wgpu::Queue,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (width, height) = self.size;
+        if self.gif_recorder.format == ExportFormat::Video {
+            return self.queue_rgba_readback(device, queue);
+        }
         if self.gif_recorder.gpu.is_none() {
             let pal = self
                 .gif_recorder
@@ -617,6 +805,66 @@ impl ObamifyApp {
             buffer: readback,
             ready,
             indexed: true,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ObamifyApp {
+    /// Queue a readback of the colour texture's raw RGBA pixels (no quantization).
+    fn queue_rgba_readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (width, height) = self.size;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (width * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video readback"),
+            size: padded as u64 * height as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("video capture"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_in_cb = Arc::clone(&ready);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    ready_in_cb.store(true, Ordering::Release);
+                }
+            });
+        self.gif_recorder.inflight.push_back(InFlight {
+            buffer: readback,
+            ready,
+            indexed: false,
         });
         Ok(())
     }

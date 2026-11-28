@@ -9,6 +9,10 @@ target
 target_ra
 target_wasm
 
+/FFMPEG/*
+
+!/FFMPEG/Put_FFmpeg_here.txt
+
 # https://github.com/lycheeverse/lychee
 .lycheecache
 

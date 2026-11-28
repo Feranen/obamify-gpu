@@ -11,7 +11,7 @@ use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
 use crate::app::calculate::util::fit_dims;
-use crate::app::gif_recorder::GifStatus;
+use crate::app::gif_recorder::{ExportFormat, GifStatus};
 use crate::app::preset::Preset;
 use crate::app::preset::UnprocessedPreset;
 use eframe::App;
@@ -381,11 +381,25 @@ impl App for ObamifyApp {
                                 self.gui.animate = true;
                                 self.sim.prepare_play(&mut self.seeds, self.reverse);
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            ui.horizontal(|ui| {
+                                ui.label("export as");
+                                ui.selectable_value(
+                                    &mut self.gif_recorder.format,
+                                    ExportFormat::Gif,
+                                    "gif",
+                                );
+                                ui.selectable_value(
+                                    &mut self.gif_recorder.format,
+                                    ExportFormat::Video,
+                                    "video (mp4)",
+                                );
+                            });
                             ui.horizontal(|ui| {
                                 let mut sizes = vec![512u32, 1024, DEFAULT_RESOLUTION];
                                 sizes.sort_unstable();
                                 sizes.dedup();
-                                egui::ComboBox::from_label("gif size")
+                                egui::ComboBox::from_label("export size")
                                     .selected_text(if self.gif_recorder.resolution == DEFAULT_RESOLUTION {
                                         format!("{} px (same as app)", DEFAULT_RESOLUTION)
                                     } else {
@@ -406,10 +420,11 @@ impl App for ObamifyApp {
                                     });
                             });
                             if ui
-                                .button(if self.reverse {
-                                    "save reverse gif"
-                                } else {
-                                    "save gif"
+                                .button(match (self.reverse, self.gif_recorder.format) {
+                                    (true, ExportFormat::Gif) => "save reverse gif",
+                                    (false, ExportFormat::Gif) => "save gif",
+                                    (true, ExportFormat::Video) => "save reverse video",
+                                    (false, ExportFormat::Video) => "save video",
                                 })
                                 .clicked()
                             {
@@ -417,11 +432,19 @@ impl App for ObamifyApp {
                                 self.gif_recorder.encoder = None;
                                 // the gif has the same shape as the image
                                 let gif_size = self.canvas_for_current_preset(self.gif_recorder.resolution);
-                                if let Err(err) = self
-                                    .gif_recorder
-                                    .init_encoder(self.colors.read().unwrap().as_ref(), gif_size)
-                                {
-                                    self.gif_recorder.status = GifStatus::Error(err.to_string());
+                                let export_name =
+                                    self.gif_recorder.get_name(self.sim.name(), self.reverse);
+                                if let Err(err) = self.gif_recorder.init_encoder(
+                                    self.colors.read().unwrap().as_ref(),
+                                    gif_size,
+                                    &export_name,
+                                ) {
+                                    if err.to_string() == "cancelled" {
+                                        self.gif_recorder.stop();
+                                    } else {
+                                        self.gif_recorder.status =
+                                            GifStatus::Error(err.to_string());
+                                    }
                                 } else {
                                     self.resize_textures(device, gif_size, false);
                                     self.reset_sim(device, &rs.queue);
@@ -1032,7 +1055,12 @@ impl App for ObamifyApp {
                     match self.gif_recorder.status.clone() {
                         GifStatus::Recording => {
                             let (done, total) = self.gif_recorder.progress();
-                            ui.label(format!("recording gif... {done}/{total} frames"));
+                            let what = if self.gif_recorder.format == ExportFormat::Video {
+                                "video"
+                            } else {
+                                "gif"
+                            };
+                            ui.label(format!("recording {what}... {done}/{total} frames"));
                             if ui.button("cancel").clicked() {
                                 self.stop_recording_gif(device, &rs.queue);
                                 self.gui.animate = false;
@@ -1049,7 +1077,11 @@ impl App for ObamifyApp {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         GifStatus::Complete(path) => {
-                            ui.label("gif saved!");
+                            ui.label(if self.gif_recorder.format == ExportFormat::Video {
+                                "video saved!"
+                            } else {
+                                "gif saved!"
+                            });
                             ui.horizontal(|ui| {
                                 if ui.button("open file").clicked() {
                                     opener::reveal(path).ok();
