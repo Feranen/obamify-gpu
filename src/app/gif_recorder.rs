@@ -23,6 +23,34 @@ pub const GIF_FRAMERATE: u32 = 50;
 /// Video export runs at the app's own refresh rate.
 pub const VIDEO_FRAMERATE: u32 = 60;
 
+/// Video size/quality trade-off (x264 CRF: lower = bigger file, closer to the original).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoQuality {
+    Small,
+    Balanced,
+    High,
+    Maximum,
+}
+impl VideoQuality {
+    pub const ALL: [VideoQuality; 4] = [Self::Small, Self::Balanced, Self::High, Self::Maximum];
+    pub fn crf(self) -> u32 {
+        match self {
+            Self::Small => 33,
+            Self::Balanced => 24,
+            Self::High => 18,
+            Self::Maximum => 10,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "smaller file",
+            Self::Balanced => "balanced",
+            Self::High => "high quality",
+            Self::Maximum => "maximum quality",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     Gif,
@@ -122,6 +150,7 @@ fn find_ffmpeg() -> std::ffi::OsString {
 fn spawn_video_worker(
     size: (u32, u32),
     fps: u32,
+    crf: u32,
     path: &std::path::Path,
 ) -> Result<EncoderWorker, String> {
     use std::io::Write;
@@ -140,7 +169,9 @@ fn spawn_video_worker(
             "-vf",
             "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
         ])
-        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "12"])
+        .args(["-c:v", "libx264", "-preset", "veryfast"])
+        .arg("-crf")
+        .arg(crf.to_string())
         .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
         .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
         .arg(path)
@@ -374,6 +405,7 @@ pub struct GifRecorder {
     /// pixel-for-pixel what the preview renders.
     pub resolution: u32,
     pub format: ExportFormat,
+    pub video_quality: VideoQuality,
     #[cfg(not(target_arch = "wasm32"))]
     video_path: Option<PathBuf>,
     /// A frame the encoder queue had no room for yet (the UI thread must never block on it)
@@ -405,6 +437,7 @@ impl GifRecorder {
             frame_count: 0,
             resolution: crate::app::DEFAULT_RESOLUTION,
             format: ExportFormat::Gif,
+            video_quality: VideoQuality::Small,
             #[cfg(not(target_arch = "wasm32"))]
             video_path: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -601,7 +634,7 @@ impl GifRecorder {
                 .set_file_name(format!("{}.mp4", name))
                 .save_file()
                 .ok_or("cancelled")?;
-            self.worker = Some(spawn_video_worker(size, VIDEO_FRAMERATE, &path)?);
+            self.worker = Some(spawn_video_worker(size, VIDEO_FRAMERATE, self.video_quality.crf(), &path)?);
             self.video_path = Some(path);
             self.pending = None;
             self.encoder = None;

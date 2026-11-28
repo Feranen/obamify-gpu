@@ -11,7 +11,7 @@ use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
 use crate::app::calculate::util::fit_dims;
-use crate::app::gif_recorder::{ExportFormat, GifStatus};
+use crate::app::gif_recorder::{ExportFormat, GifStatus, VideoQuality};
 use crate::app::preset::Preset;
 use crate::app::preset::UnprocessedPreset;
 use eframe::App;
@@ -395,8 +395,22 @@ impl App for ObamifyApp {
                                     "video (mp4)",
                                 );
                             });
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if self.gif_recorder.format == ExportFormat::Video {
+                                egui::ComboBox::from_label("video quality")
+                                    .selected_text(self.gif_recorder.video_quality.label())
+                                    .show_ui(ui, |ui| {
+                                        for q in VideoQuality::ALL {
+                                            ui.selectable_value(
+                                                &mut self.gif_recorder.video_quality,
+                                                q,
+                                                q.label(),
+                                            );
+                                        }
+                                    });
+                            }
                             ui.horizontal(|ui| {
-                                let mut sizes = vec![512u32, 1024, DEFAULT_RESOLUTION];
+                                let mut sizes = vec![512u32, 720, 1024, 1536, DEFAULT_RESOLUTION];
                                 sizes.sort_unstable();
                                 sizes.dedup();
                                 egui::ComboBox::from_label("export size")
