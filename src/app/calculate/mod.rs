@@ -63,7 +63,8 @@ struct ImgDiffWeights<'a> {
     source: Vec<(u8, u8, u8)>,
     target: Vec<(u8, u8, u8)>,
     weights: Vec<i64>,
-    sidelen: usize,
+    /// width of the image in pixels (row length)
+    width: usize,
     settings: &'a GenerationSettings,
 }
 
@@ -81,8 +82,8 @@ impl Weights<i64> for ImgDiffWeights<'_> {
 
     #[inline(always)]
     fn at(&self, row: usize, col: usize) -> i64 {
-        let (x1, y1) = (row % self.sidelen, row / self.sidelen);
-        let (x2, y2) = (col % self.sidelen, col / self.sidelen);
+        let (x1, y1) = (row % self.width, row / self.width);
+        let (x2, y2) = (col % self.width, col / self.width);
         let (r1, g1, b1) = self.target[row];
         let (r2, g2, b2) = self.source[col];
         let weight = self.weights[row];
@@ -143,7 +144,8 @@ pub fn process_optimal<S: ProgressSink>(
     )
     .unwrap();
     // let start_time = std::time::Instant::now();
-    let (source_pixels, target_pixels, weights) = util::get_images(source_img, &settings)?;
+    let (source_pixels, target_pixels, weights, (width, height)) =
+        util::get_images(source_img, &settings)?;
 
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -151,6 +153,7 @@ pub fn process_optimal<S: ProgressSink>(
             &source_pixels,
             &target_pixels,
             &weights,
+            (width, height),
             &settings,
             tx,
             &cancel,
@@ -163,8 +166,8 @@ pub fn process_optimal<S: ProgressSink>(
                 tx.send(ProgressMsg::Done(Preset {
                     inner: UnprocessedPreset {
                         name: unprocessed.name,
-                        width: settings.sidelen,
-                        height: settings.sidelen,
+                        width,
+                        height,
                         source_img: source_pixels
                             .iter()
                             .flat_map(|(r, g, b)| [*r, *g, *b])
@@ -182,7 +185,7 @@ pub fn process_optimal<S: ProgressSink>(
         source: source_pixels.clone(),
         target: target_pixels,
         weights,
-        sidelen: settings.sidelen as usize,
+        width: width as usize,
         settings: &settings,
     };
 
@@ -307,12 +310,11 @@ pub fn process_optimal<S: ProgressSink>(
                         .into_iter()
                         .map(|a| a.unwrap_or(0))
                         .collect::<Vec<_>>(),
-                    settings.sidelen,
                 );
 
                 tx.send(ProgressMsg::UpdatePreview {
-                    width: settings.sidelen,
-                    height: settings.sidelen,
+                    width,
+                    height,
                     data,
                 });
             }
@@ -330,8 +332,8 @@ pub fn process_optimal<S: ProgressSink>(
     tx.send(ProgressMsg::Done(Preset {
         inner: UnprocessedPreset {
             name: unprocessed.name,
-            width: settings.sidelen,
-            height: settings.sidelen,
+            width,
+            height,
             source_img: source_pixels
                 .into_iter()
                 .flat_map(|(r, g, b)| [r, g, b])
@@ -347,8 +349,9 @@ pub fn process_optimal<S: ProgressSink>(
     Ok(())
 }
 
-fn make_new_img(source_pixels: &[(u8, u8, u8)], assignments: &[usize], sidelen: u32) -> Vec<u8> {
-    let mut img = vec![0; (sidelen * sidelen * 3) as usize];
+/// RGB data of the image made by putting `source_pixels[assignments[i]]` at position `i`.
+fn make_new_img(source_pixels: &[(u8, u8, u8)], assignments: &[usize]) -> Vec<u8> {
+    let mut img = vec![0; assignments.len() * 3];
     for (target_idx, source_idx) in assignments.iter().enumerate() {
         let (r, g, b) = source_pixels[*source_idx];
         let base = target_idx * 3;
@@ -415,13 +418,15 @@ pub fn process_genetic<S: ProgressSink>(
     )
     .unwrap();
     // let start_time = std::time::Instant::now();
-    let (source_pixels, target_pixels, weights) = util::get_images(source_img, &settings)?;
+    let (source_pixels, target_pixels, weights, (width, height)) =
+        util::get_images(source_img, &settings)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         match gpu_genetic::run(
             &source_pixels,
             &target_pixels,
             &weights,
+            (width, height),
             &settings,
             tx,
             &cancel,
@@ -434,8 +439,8 @@ pub fn process_genetic<S: ProgressSink>(
                 tx.send(ProgressMsg::Done(Preset {
                     inner: UnprocessedPreset {
                         name: unprocessed.name,
-                        width: settings.sidelen,
-                        height: settings.sidelen,
+                        width,
+                        height,
                         source_img: source_pixels
                             .iter()
                             .flat_map(|(r, g, b)| [*r, *g, *b])
@@ -453,8 +458,8 @@ pub fn process_genetic<S: ProgressSink>(
         .iter()
         .enumerate()
         .map(|(i, &(r, g, b))| {
-            let x = (i as u32 % settings.sidelen) as u16;
-            let y = (i as u32 / settings.sidelen) as u16;
+            let x = (i as u32 % width) as u16;
+            let y = (i as u32 / width) as u16;
             let mut p = Pixel::new(x, y, (r, g, b), 0);
             let h = p.calc_heuristic(
                 (x, y),
@@ -470,18 +475,19 @@ pub fn process_genetic<S: ProgressSink>(
     let mut rng = frand::Rand::with_seed(12345);
     let swaps_per_generation = SWAPS_PER_GENERATION_PER_PIXEL * pixels.len();
 
-    let mut max_dist = settings.sidelen;
+    let max_side = width.max(height);
+    let mut max_dist = max_side;
     loop {
         let mut swaps_made = 0;
         for _ in 0..swaps_per_generation {
             let apos = rng.gen_range(0..pixels.len() as u32) as usize;
-            let ax = (apos % settings.sidelen as usize) as u16;
-            let ay = (apos / settings.sidelen as usize) as u16;
+            let ax = (apos % width as usize) as u16;
+            let ay = (apos / width as usize) as u16;
             let bx = (ax as i16 + rng.gen_range(-(max_dist as i16)..(max_dist as i16 + 1)))
-                .clamp(0, settings.sidelen as i16 - 1) as u16;
+                .clamp(0, width as i16 - 1) as u16;
             let by = (ay as i16 + rng.gen_range(-(max_dist as i16)..(max_dist as i16 + 1)))
-                .clamp(0, settings.sidelen as i16 - 1) as u16;
-            let bpos = by as usize * settings.sidelen as usize + bx as usize;
+                .clamp(0, height as i16 - 1) as u16;
+            let bpos = by as usize * width as usize + bx as usize;
 
             let t_a = target_pixels[apos];
             let t_b = target_pixels[bpos];
@@ -522,7 +528,7 @@ pub fn process_genetic<S: ProgressSink>(
 
         let assignments = pixels
             .iter()
-            .map(|p| p.src_y as usize * settings.sidelen as usize + p.src_x as usize)
+            .map(|p| p.src_y as usize * width as usize + p.src_x as usize)
             .collect::<Vec<_>>();
         //debug_print(format!("max_dist = {max_dist}, swaps made = {swaps_made}"));
         if max_dist < 4 && swaps_made < 10 {
@@ -530,8 +536,8 @@ pub fn process_genetic<S: ProgressSink>(
             tx.send(ProgressMsg::Done(Preset {
                 inner: UnprocessedPreset {
                     name: unprocessed.name,
-                    width: settings.sidelen,
-                    height: settings.sidelen,
+                    width,
+                    height,
                     source_img: source_pixels
                         .iter()
                         .flat_map(|(r, g, b)| [*r, *g, *b])
@@ -541,14 +547,14 @@ pub fn process_genetic<S: ProgressSink>(
             }));
             return Ok(());
         }
-        let data = make_new_img(&source_pixels, &assignments, settings.sidelen);
+        let data = make_new_img(&source_pixels, &assignments);
         tx.send(ProgressMsg::UpdatePreview {
-            width: settings.sidelen,
-            height: settings.sidelen,
+            width,
+            height,
             data,
         });
         tx.send(ProgressMsg::Progress(
-            1.0 - max_dist as f32 / settings.sidelen as f32,
+            1.0 - max_dist as f32 / max_side as f32,
         ));
 
         max_dist = (max_dist as f32 * 0.99).max(2.0) as u32;

@@ -138,7 +138,8 @@ pub fn drawing_process_genetic(
     let source_img =
         image::ImageBuffer::from_raw(source.width, source.height, source.source_img.clone())
             .unwrap();
-    let (source_pixels, target_pixels, weights) =
+    // drawing mode always works on a square canvas (default settings use a 1:1 aspect)
+    let (source_pixels, target_pixels, weights, _dims) =
         calculate::util::get_images(source_img, &settings)?;
 
     let mut pixels = {

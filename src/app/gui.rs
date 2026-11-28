@@ -6,9 +6,11 @@ use super::ObamifyApp;
 use crate::app::DEFAULT_RESOLUTION;
 use crate::app::calculate;
 use crate::app::calculate::ProgressMsg;
+use crate::app::calculate::util::AspectMode;
 use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
+use crate::app::calculate::util::fit_dims;
 use crate::app::gif_recorder::GIF_RESOLUTION;
 use crate::app::gif_recorder::GifStatus;
 use crate::app::preset::Preset;
@@ -157,7 +159,7 @@ impl App for ObamifyApp {
         // Ensure texture is registered exactly once per allocation
         self.ensure_registered_texture(
             rs,
-            if self.size.0 < 512 {
+            if self.size.0.max(self.size.1) < 512 {
                 wgpu::FilterMode::Nearest
             } else {
                 wgpu::FilterMode::Linear
@@ -230,7 +232,7 @@ impl App for ObamifyApp {
                                 let steps = self.gif_recorder.steps_after_capture();
                                 self.gif_recorder.frame_count += 1;
                                 for _ in 0..steps {
-                                    self.sim.update(&mut self.seeds, self.size.0);
+                                    self.sim.update(&mut self.seeds, self.size);
                                 }
                             }
                             Err(e) => {
@@ -244,7 +246,7 @@ impl App for ObamifyApp {
                     let dt = ctx.input(|i| i.unstable_dt);
                     interpolated = self.advance_morph(dt);
                 } else {
-                    self.sim.update(&mut self.seeds, self.size.0);
+                    self.sim.update(&mut self.seeds, self.size);
                 }
                 // Positions reach the shaders through the seed texture (also what WebGL needs)
                 let shown: &[crate::app::SeedPos] = if interpolated {
@@ -305,7 +307,7 @@ impl App for ObamifyApp {
                                         ui.close();
                                     }
                                     ProgressMsg::UpdateAssignments(assignments) => {
-                                        self.sim.set_assignments(assignments, self.size.0)
+                                        self.sim.set_assignments(assignments, self.size)
                                     }
                                     ProgressMsg::Progress(_) => todo!(),
                                     ProgressMsg::Done(_) => todo!(),
@@ -368,21 +370,19 @@ impl App for ObamifyApp {
                             {
                                 self.gif_recorder.status = GifStatus::Recording;
                                 self.gif_recorder.encoder = None;
+                                // the gif has the same shape as the image
+                                let gif_size = self.canvas_for_current_preset(GIF_RESOLUTION);
                                 if let Err(err) = self
                                     .gif_recorder
-                                    .init_encoder(self.colors.read().unwrap().as_ref())
+                                    .init_encoder(self.colors.read().unwrap().as_ref(), gif_size)
                                 {
                                     self.gif_recorder.status = GifStatus::Error(err.to_string());
                                 } else {
-                                    self.resize_textures(
-                                        device,
-                                        (GIF_RESOLUTION, GIF_RESOLUTION),
-                                        false,
-                                    );
+                                    self.resize_textures(device, gif_size, false);
                                     self.reset_sim(device, &rs.queue);
                                     self.gui.animate = true;
                                     for _ in 0..20 {
-                                        self.sim.update(&mut self.seeds, self.size.0);
+                                        self.sim.update(&mut self.seeds, self.size);
                                     }
                                 }
                             }
@@ -608,6 +608,50 @@ impl App for ObamifyApp {
 
                             ui.separator();
 
+                            // which image decides the shape of the result
+                            if let Some((source_img, settings, cache)) =
+                                self.gui.configuring_generation.as_mut()
+                            {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(max_w, 0.0),
+                                    egui::Layout::left_to_right(egui::Align::Center)
+                                        .with_main_wrap(true),
+                                    |ui| {
+                                        ui.label("result shape:");
+                                        for mode in AspectMode::ALL {
+                                            let selected = settings.aspect == mode;
+                                            let resp = ui
+                                                .add(egui::Button::selectable(
+                                                    selected,
+                                                    mode.label(),
+                                                ))
+                                                .on_hover_text(match mode {
+                                                    AspectMode::Square => {
+                                                        "square result (1:1)"
+                                                    }
+                                                    AspectMode::Source => {
+                                                        "result has the same width : height \
+                                                         ratio as the source image"
+                                                    }
+                                                    AspectMode::Target => {
+                                                        "result has the same width : height \
+                                                         ratio as the target image"
+                                                    }
+                                                });
+                                            if resp.clicked() && !selected {
+                                                settings.aspect = mode;
+                                                // every preview depends on the shape
+                                                *cache = GuiImageCache::default();
+                                            }
+                                        }
+                                    },
+                                );
+                                let (out_w, out_h) = settings.output_dims(source_img.dimensions());
+                                ui.weak(format!("result: {out_w} × {out_h} px"));
+                            }
+
+                            ui.separator();
+
                             let mut change_source = false;
                             let mut change_target = false;
 
@@ -621,12 +665,19 @@ impl App for ObamifyApp {
                                     if let Some((source_img, settings, cache)) =
                                         self.gui.configuring_generation.as_mut()
                                     {
+                                        // previews have the shape of the result
+                                        let (out_w, out_h) =
+                                            settings.output_dims(source_img.dimensions());
+                                        let crop_preview_dims = fit_dims(out_w, out_h, 128);
+                                        let overlap_preview_dims = fit_dims(out_w, out_h, 64);
+
                                         change_source = image_crop_gui(
                                             "source",
                                             ui,
                                             source_img,
                                             &mut settings.source_crop_scale,
                                             &mut cache.source_preview,
+                                            crop_preview_dims,
                                         );
                                         if is_landscape {
                                             // ./arrow-right.svg
@@ -639,6 +690,7 @@ impl App for ObamifyApp {
                                                     source_img,
                                                     &settings.get_raw_target(),
                                                     0.5,
+                                                    overlap_preview_dims,
                                                 );
 
                                                 ui.add(
@@ -656,6 +708,7 @@ impl App for ObamifyApp {
                                             &settings.get_raw_target(),
                                             &mut settings.target_crop_scale,
                                             &mut cache.target_preview,
+                                            crop_preview_dims,
                                         );
                                     }
                                 },
@@ -671,7 +724,7 @@ impl App for ObamifyApp {
                                             &mut app.gui.configuring_generation
                                         {
                                             *src = img;
-                                            cache.source_preview = None;
+                                            *cache = GuiImageCache::default();
                                         }
                                     },
                                 );
@@ -685,7 +738,7 @@ impl App for ObamifyApp {
                                             &mut app.gui.configuring_generation
                                         {
                                             settings.set_raw_target(img);
-                                            cache.target_preview = None;
+                                            *cache = GuiImageCache::default();
                                         }
                                     },
                                 );
@@ -711,6 +764,10 @@ impl App for ObamifyApp {
                                                         64..=1024,
                                                     )
                                                     .text("resolution"),
+                                                )
+                                                .on_hover_text(
+                                                    "the result has about resolution × resolution \
+                                                     pixels, whatever its shape",
                                                 );
 
                                                 let slider_w = ui.available_width().min(260.0);
@@ -776,6 +833,9 @@ impl App for ObamifyApp {
                                             .process_cancelled
                                             .store(false, std::sync::atomic::Ordering::Relaxed);
 
+                                        // size of the result, so the progress preview fits it
+                                        let out_dims = settings.output_dims(img.dimensions());
+
                                         let unprocessed = UnprocessedPreset {
                                             name: settings.name.clone(),
                                             width: img.width(),
@@ -783,11 +843,7 @@ impl App for ObamifyApp {
                                             source_img: img.into_raw(),
                                         };
 
-                                        self.resize_textures(
-                                            device,
-                                            (settings.sidelen, settings.sidelen),
-                                            false,
-                                        );
+                                        self.resize_textures(device, out_dims, false);
 
                                         #[cfg(target_arch = "wasm32")]
                                         {
@@ -845,7 +901,11 @@ impl App for ObamifyApp {
                                     self.preview_image = None;
                                     self.resize_textures(
                                         device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
+                                        fit_dims(
+                                            new_preset.inner.width,
+                                            new_preset.inner.height,
+                                            DEFAULT_RESOLUTION,
+                                        ),
                                         false,
                                     );
                                     //self.gui.presets = get_presets();
@@ -881,16 +941,12 @@ impl App for ObamifyApp {
                                 }
                                 ProgressMsg::Cancelled => {
                                     self.preview_image = None;
-                                    self.resize_textures(
-                                        device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
-                                        false,
-                                    );
+                                    self.resize_to_current_preset(device, DEFAULT_RESOLUTION);
                                     self.gui.hide_progress_modal();
                                     ui.close();
                                 }
                                 ProgressMsg::UpdateAssignments(assignments) => {
-                                    self.sim.set_assignments(assignments, self.size.0)
+                                    self.sim.set_assignments(assignments, self.size)
                                 }
                             }
                         }
@@ -917,11 +973,7 @@ impl App for ObamifyApp {
                                     }
                                     self.worker = None;
                                     self.preview_image = None;
-                                    self.resize_textures(
-                                        device,
-                                        (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION),
-                                        false,
-                                    );
+                                    self.resize_to_current_preset(device, DEFAULT_RESOLUTION);
                                     self.gui.hide_progress_modal();
                                     ui.close();
                                 }
@@ -1000,8 +1052,11 @@ impl App for ObamifyApp {
                     |ui| {
                         if let Some(id) = self.egui_tex_id {
                             let full = ui.available_size();
-                            let aspect = self.size.0 as f32 / self.size.1 as f32;
-                            let desired = full.x.min(full.y) * egui::vec2(1.0, aspect);
+                            let (tex_w, tex_h) = (self.size.0 as f32, self.size.1 as f32);
+                            let aspect = tex_w / tex_h;
+                            // biggest size with the picture's shape that fits the panel
+                            let fit = (full.x / tex_w).min(full.y / tex_h);
+                            let desired = egui::vec2(tex_w * fit, tex_h * fit);
                             ui.add(egui::Image::new((id, desired)).maintain_aspect_ratio(true));
 
                             #[cfg(not(target_arch = "wasm32"))]
@@ -1260,17 +1315,18 @@ fn image_overlap_preview(
     source_img: &SourceImg,
     get_raw_target: &SourceImg,
     blend: f32,
+    (width, height): (u32, u32),
 ) {
     let tex = if cache.overlap_preview.is_none()
         || cache.source_preview.is_none()
         || cache.target_preview.is_none()
     {
-        let src_img = settings.source_crop_scale.apply(source_img, 64);
-        let tgt_img = settings.target_crop_scale.apply(get_raw_target, 64);
+        let src_img = settings.source_crop_scale.apply(source_img, width, height);
+        let tgt_img = settings.target_crop_scale.apply(get_raw_target, width, height);
         let blended = blend_rgb_images(&src_img, &tgt_img, blend);
         let p = ui.ctx().load_texture(
             arg,
-            egui::ColorImage::from_rgb([64, 64], blended.as_raw()),
+            egui::ColorImage::from_rgb([width as usize, height as usize], blended.as_raw()),
             egui::TextureOptions::LINEAR,
         );
         cache.overlap_preview = Some(p.clone());
@@ -1287,6 +1343,7 @@ fn image_crop_gui(
     img: &SourceImg,
     crop_scale: &mut CropScale,
     cache: &mut Option<TextureHandle>,
+    (width, height): (u32, u32),
 ) -> bool {
     let mut open_file_dialog = false;
     ui.vertical(|ui| {
@@ -1294,7 +1351,10 @@ fn image_crop_gui(
             None => {
                 let p = ui.ctx().load_texture(
                     name,
-                    egui::ColorImage::from_rgb([128, 128], crop_scale.apply(img, 128).as_raw()),
+                    egui::ColorImage::from_rgb(
+                        [width as usize, height as usize],
+                        crop_scale.apply(img, width, height).as_raw(),
+                    ),
                     egui::TextureOptions::LINEAR,
                 );
                 *cache = Some(p.clone());

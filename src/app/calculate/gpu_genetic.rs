@@ -15,7 +15,7 @@ pub enum GpuResult {
 }
 
 const SHADER: &str = r#"
-struct Params { dx: i32, dy: i32, ox: i32, oy: i32, side: i32, prox: f32, p0: u32, p1: u32 }
+struct Params { dx: i32, dy: i32, ox: i32, oy: i32, w: i32, prox: f32, h: i32, p0: u32 }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> asg: array<u32>;
 @group(0) @binding(2) var<storage, read> target_px: array<u32>;
@@ -29,9 +29,9 @@ fn unpack(c: u32) -> vec3<f32> {
 
 // cost of putting source pixel s at target position t
 fn cost(s: u32, t: u32) -> f32 {
-    let side = u32(P.side);
-    let sx = f32(s % side); let sy = f32(s / side);
-    let tx = f32(t % side); let ty = f32(t / side);
+    let w = u32(P.w);
+    let sx = f32(s % w); let sy = f32(s / w);
+    let tx = f32(t % w); let ty = f32(t / w);
     let d = unpack(source_px[s]) - unpack(target_px[t]);
     let color = dot(d, d);
     let sp = ((sx - tx) * (sx - tx) + (sy - ty) * (sy - ty)) * P.prox;
@@ -40,11 +40,11 @@ fn cost(s: u32, t: u32) -> f32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = u32(P.side * P.side);
+    let n = u32(P.w * P.h);
     let a = gid.x;
     if (a >= n) { return; }
-    let x = i32(a) % P.side;
-    let y = i32(a) / P.side;
+    let x = i32(a) % P.w;
+    let y = i32(a) / P.w;
     if (P.dx != 0) {
         let m = abs(P.dx);
         if ((((x + P.ox) / m) & 1) != 0) { return; }
@@ -55,8 +55,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let bx = x + P.dx;
     let by = y + P.dy;
-    if (bx < 0 || by < 0 || bx >= P.side || by >= P.side) { return; }
-    let b = u32(by * P.side + bx);
+    if (bx < 0 || by < 0 || bx >= P.w || by >= P.h) { return; }
+    let b = u32(by * P.w + bx);
     let sa = asg[a];
     let sb = asg[b];
     let cur = cost(sa, a) + cost(sb, b);
@@ -87,12 +87,15 @@ pub fn run<S: ProgressSink>(
     source: &[(u8, u8, u8)],
     target: &[(u8, u8, u8)],
     weights: &[i64],
+    (width, height): (u32, u32),
     settings: &GenerationSettings,
     tx: &mut S,
     cancel: &AtomicBool,
 ) -> Result<GpuResult, Box<dyn std::error::Error>> {
-    let side = settings.sidelen as i32;
-    let n = (side * side) as usize;
+    // `source` / `target` / `weights` are row-major, `width` x `height` pixels
+    let (width, height) = (width as i32, height as i32);
+    let n = (width * height) as usize;
+    let max_side = width.max(height);
 
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -247,7 +250,7 @@ pub fn run<S: ProgressSink>(
 
     let prox_bits = (settings.proximity_importance as f32).to_bits() as i32;
     let mut rng = Rng(12345);
-    let mut max_dist = side;
+    let mut max_dist = max_side;
 
     for _gen in 0..MAX_GENERATIONS {
         if cancel.load(Ordering::Relaxed) {
@@ -274,7 +277,7 @@ pub fn run<S: ProgressSink>(
             } else {
                 0
             };
-            let words: [i32; 8] = [dx, dy, ox, oy, side, prox_bits, 0, 0];
+            let words: [i32; 8] = [dx, dy, ox, oy, width, prox_bits, height, 0];
             bytes[p * STRIDE..p * STRIDE + 32].copy_from_slice(bytemuck::cast_slice(&words));
         }
         queue.write_buffer(&params_buf, 0, &bytes);
@@ -314,11 +317,13 @@ pub fn run<S: ProgressSink>(
         }
 
         tx.send(ProgressMsg::UpdatePreview {
-            width: settings.sidelen,
-            height: settings.sidelen,
-            data: make_new_img(source, &assignments, settings.sidelen),
+            width: width as u32,
+            height: height as u32,
+            data: make_new_img(source, &assignments),
         });
-        tx.send(ProgressMsg::Progress(1.0 - max_dist as f32 / side as f32));
+        tx.send(ProgressMsg::Progress(
+            1.0 - max_dist as f32 / max_side as f32,
+        ));
 
         max_dist = ((max_dist as f32 * DECAY).max(2.0)) as i32;
     }

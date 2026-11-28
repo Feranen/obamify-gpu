@@ -55,20 +55,31 @@ where
 pub(crate) fn get_images(
     source: SourceImg,
     settings: &GenerationSettings,
-) -> Result<(Vec<(u8, u8, u8)>, Vec<(u8, u8, u8)>, Vec<i64>), Box<dyn Error>> {
-    let source = settings.source_crop_scale.apply(&source, settings.sidelen);
+) -> Result<
+    (
+        Vec<(u8, u8, u8)>,
+        Vec<(u8, u8, u8)>,
+        Vec<i64>,
+        (u32, u32),
+    ),
+    Box<dyn Error>,
+> {
+    // size of the result (decided by the chosen aspect ratio); both images are cropped to it
+    let (width, height) = settings.output_dims(source.dimensions());
+
+    let source = settings.source_crop_scale.apply(&source, width, height);
     let source_pixels = source
         .pixels()
         .map(|p| (p[0], p[1], p[2]))
         .collect::<Vec<_>>();
 
-    let (target, weights) = settings.get_target()?;
+    let (target, weights) = settings.get_target(width, height)?;
     let target_pixels = target
         .pixels()
         .map(|p| (p[0], p[1], p[2]))
         .collect::<Vec<_>>();
     assert_eq!(source_pixels.len(), target_pixels.len());
-    Ok((source_pixels, target_pixels, weights))
+    Ok((source_pixels, target_pixels, weights, (width, height)))
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -87,34 +98,99 @@ impl CropScale {
         }
     }
 
-    pub fn apply(&self, img: &SourceImg, sidelen: u32) -> SourceImg {
+    /// Crops `img` to the `out_w` x `out_h` aspect ratio and resizes it to exactly that size.
+    ///
+    /// At `scale == 1` the crop window is the largest window with the output's aspect ratio
+    /// that fits inside the image; zooming shrinks that window and `x`/`y` move it around
+    /// in whatever free space is left.
+    pub fn apply(&self, img: &SourceImg, out_w: u32, out_h: u32) -> SourceImg {
         let (w, h) = img.dimensions();
+        let (w_f, h_f) = (w as f32, h as f32);
+        let out_aspect = out_w as f32 / out_h.max(1) as f32;
+
+        let (base_w, base_h) = if w_f / h_f >= out_aspect {
+            (h_f * out_aspect, h_f) // image is wider than the output: use the full height
+        } else {
+            (w_f, w_f / out_aspect) // image is taller than the output: use the full width
+        };
 
         let s = self.scale.max(1.0);
+        let crop_w = (base_w / s).floor().clamp(1.0, w_f);
+        let crop_h = (base_h / s).floor().clamp(1.0, h_f);
 
-        let base_side = w.min(h) as f32;
-        let mut crop_side = (base_side / s).floor().max(1.0);
-
-        crop_side = crop_side.min(w as f32).min(h as f32);
-
-        let max_x_off = (w as f32 - crop_side).max(0.0);
-        let max_y_off = (h as f32 - crop_side).max(0.0);
+        let max_x_off = (w_f - crop_w).max(0.0);
+        let max_y_off = (h_f - crop_h).max(0.0);
 
         let xn = (self.x.clamp(-1.0, 1.0) + 1.0) * 0.5;
         let yn = (self.y.clamp(-1.0, 1.0) + 1.0) * 0.5;
 
         let x0 = (xn * max_x_off).floor() as u32;
         let y0 = (yn * max_y_off).floor() as u32;
-        let cs = crop_side as u32;
-        let cropped = imageops::crop_imm(img, x0, y0, cs, cs).to_image();
+        let (cw, ch) = (crop_w as u32, crop_h as u32);
+        let cropped = imageops::crop_imm(img, x0, y0, cw, ch).to_image();
 
-        if cs == sidelen {
+        if cw == out_w && ch == out_h {
             cropped
         } else {
-            imageops::resize(&cropped, sidelen, sidelen, imageops::FilterType::Lanczos3)
+            imageops::resize(&cropped, out_w, out_h, imageops::FilterType::Lanczos3)
         }
     }
 }
+
+/// Which image decides the shape (width : height) of the result.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AspectMode {
+    /// 1:1
+    #[default]
+    Square,
+    /// same ratio as the source image
+    Source,
+    /// same ratio as the target image
+    Target,
+}
+
+impl AspectMode {
+    pub const ALL: [AspectMode; 3] = [AspectMode::Square, AspectMode::Source, AspectMode::Target];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AspectMode::Square => "1:1",
+            AspectMode::Source => "source image",
+            AspectMode::Target => "target image",
+        }
+    }
+}
+
+/// The longest side may be at most this many times the shortest one. Wider images are
+/// cropped to this ratio (the crop sliders still pick which part is kept).
+pub const MAX_ASPECT: f32 = 4.0;
+
+/// Size of the (equal-area) result for a given ratio: it has about `sidelen * sidelen`
+/// pixels whatever the ratio, so the "resolution" slider keeps costing the same.
+pub fn dims_for_aspect(sidelen: u32, aspect: f32) -> (u32, u32) {
+    let a = if aspect.is_finite() && aspect > 0.0 {
+        aspect.clamp(1.0 / MAX_ASPECT, MAX_ASPECT)
+    } else {
+        1.0
+    };
+    let side = sidelen as f32;
+    let w = (side * a.sqrt()).round().max(1.0) as u32;
+    let h = (side / a.sqrt()).round().max(1.0) as u32;
+    (w, h)
+}
+
+/// Fits `width` x `height` inside a `max_side` x `max_side` box, keeping the ratio.
+pub fn fit_dims(width: u32, height: u32, max_side: u32) -> (u32, u32) {
+    let longest = width.max(height).max(1) as f32;
+    let scale = max_side as f32 / longest;
+    (
+        ((width as f32 * scale).round() as u32).max(1),
+        ((height as f32 * scale).round() as u32).max(1),
+    )
+}
+
+/// Size of the image that is used when no custom target is chosen (`target256.png`).
+pub const DEFAULT_TARGET_DIMS: (u32, u32) = (256, 256);
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Algorithm {
@@ -130,7 +206,11 @@ pub struct GenerationSettings {
     pub proximity_importance: i64,
     pub algorithm: Algorithm,
 
+    /// Resolution: the result has about `sidelen * sidelen` pixels (see `aspect` for its shape)
     pub sidelen: u32,
+    /// Which image decides the aspect ratio of the result
+    #[serde(default)]
+    pub aspect: AspectMode,
     custom_target: Option<(u32, u32, Vec<u8>)>,
     pub target_crop_scale: CropScale,
     pub source_crop_scale: CropScale,
@@ -146,25 +226,56 @@ impl GenerationSettings {
             algorithm: Algorithm::Genetic,
             id,
             sidelen: 128,
+            aspect: AspectMode::Square,
             custom_target: None,
             target_crop_scale: CropScale::identity(),
             source_crop_scale: CropScale::identity(),
         }
     }
 
-    pub fn get_target(&self) -> Result<(SourceImg, Vec<i64>), Box<dyn std::error::Error>> {
+    /// Target image and its weights, cropped to `width` x `height`.
+    pub fn get_target(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(SourceImg, Vec<i64>), Box<dyn std::error::Error>> {
         let target = self.get_raw_target();
-        let target = self.target_crop_scale.apply(&target, self.sidelen);
+        let target = self.target_crop_scale.apply(&target, width, height);
         let weights = if self.custom_target.is_some() {
-            vec![255; (self.sidelen * self.sidelen) as usize] // uniform weights
+            vec![255; (width * height) as usize] // uniform weights
         } else {
             let target_weights =
                 image::load_from_memory(include_bytes!("weights256.png"))?.to_rgb8();
-            let target_weights = self.target_crop_scale.apply(&target_weights, self.sidelen);
+            let target_weights = self
+                .target_crop_scale
+                .apply(&target_weights, width, height);
             load_weights(target_weights)
         };
 
         Ok((target, weights))
+    }
+
+    /// Size of the uncropped target image (cheap: nothing is decoded or copied).
+    pub fn raw_target_dims(&self) -> (u32, u32) {
+        match &self.custom_target {
+            Some((w, h, _)) => (*w, *h),
+            None => DEFAULT_TARGET_DIMS,
+        }
+    }
+
+    /// Width : height of the result for the chosen `aspect` mode.
+    pub fn aspect_ratio(&self, source_dims: (u32, u32)) -> f32 {
+        let ratio = |(w, h): (u32, u32)| w as f32 / h.max(1) as f32;
+        match self.aspect {
+            AspectMode::Square => 1.0,
+            AspectMode::Source => ratio(source_dims),
+            AspectMode::Target => ratio(self.raw_target_dims()),
+        }
+    }
+
+    /// Width and height (in pixels) of the result, given the size of the source image.
+    pub fn output_dims(&self, source_dims: (u32, u32)) -> (u32, u32) {
+        dims_for_aspect(self.sidelen, self.aspect_ratio(source_dims))
     }
 
     pub(crate) fn get_raw_target(&self) -> SourceImg {

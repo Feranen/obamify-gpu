@@ -15,7 +15,7 @@ pub enum GpuResult {
 }
 
 const SHADER: &str = r#"
-struct Params { n: u32, side: u32, eps: f32, scale: f32, prox: f32, p0: u32, p1: u32, p2: u32 }
+struct Params { n: u32, w: u32, eps: f32, scale: f32, prox: f32, p0: u32, p1: u32, p2: u32 }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read_write> price: array<f32>;
 @group(0) @binding(2) var<storage, read_write> owner: array<u32>;
@@ -35,8 +35,8 @@ fn unpack(c: u32) -> vec3<f32> {
 
 // normalized cost of putting source pixel j at target position p
 fn cost(j: u32, tc: vec3<f32>, tx: f32, ty: f32, w: f32) -> f32 {
-    let sx = f32(j % P.side);
-    let sy = f32(j / P.side);
+    let sx = f32(j % P.w);
+    let sy = f32(j / P.w);
     let d = unpack(source_px[j]) - tc;
     let color = dot(d, d);
     let dxy = (sx - tx) * (sx - tx) + (sy - ty) * (sy - ty);
@@ -59,8 +59,8 @@ fn bid(@builtin(workgroup_id) wid: vec3<u32>,
     var bi = 0u;
     if (is_live) {
         let tc = unpack(target_px[p]);
-        let tx = f32(p % P.side);
-        let ty = f32(p / P.side);
+        let tx = f32(p % P.w);
+        let ty = f32(p / P.w);
         let w = wt[p];
         var j = li;
         loop {
@@ -150,12 +150,13 @@ pub fn run<S: ProgressSink>(
     source: &[(u8, u8, u8)],
     target: &[(u8, u8, u8)],
     weights: &[i64],
+    (width, height): (u32, u32),
     settings: &GenerationSettings,
     tx: &mut S,
     cancel: &AtomicBool,
 ) -> Result<GpuResult, Box<dyn std::error::Error>> {
-    let side = settings.sidelen;
-    let n = (side * side) as usize;
+    // `source` / `target` / `weights` are row-major, `width` x `height` pixels
+    let n = (width * height) as usize;
     let prox = settings.proximity_importance as f64;
 
     // normalization: scale so the mean cost of a random pairing is ~1
@@ -172,8 +173,8 @@ pub fn run<S: ProgressSink>(
         for _ in 0..samples {
             let p = (next() % n as u64) as usize;
             let j = (next() % n as u64) as usize;
-            let (px, py) = ((p % side as usize) as f64, (p / side as usize) as f64);
-            let (jx, jy) = ((j % side as usize) as f64, (j / side as usize) as f64);
+            let (px, py) = ((p % width as usize) as f64, (p / width as usize) as f64);
+            let (jx, jy) = ((j % width as usize) as f64, (j / width as usize) as f64);
             let (a, b) = (source[j], target[p]);
             let color = (a.0 as f64 - b.0 as f64).powi(2)
                 + (a.1 as f64 - b.1 as f64).powi(2)
@@ -335,7 +336,7 @@ pub fn run<S: ProgressSink>(
 
         let words: [u32; 8] = [
             n as u32,
-            side,
+            width,
             eps_now.to_bits(),
             scale.to_bits(),
             (settings.proximity_importance as f32).to_bits(),
@@ -415,9 +416,9 @@ pub fn run<S: ProgressSink>(
             }
 
             tx.send(ProgressMsg::UpdatePreview {
-                width: side,
-                height: side,
-                data: make_new_img(source, &assignments, side),
+                width,
+                height,
+                data: make_new_img(source, &assignments),
             });
             let frac = 1.0 - unassigned as f32 / n as f32;
             tx.send(ProgressMsg::Progress((phase + frac) / total_phases));

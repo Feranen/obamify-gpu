@@ -14,6 +14,7 @@ use crate::{
 };
 
 pub const GIF_FRAMERATE: u32 = 8;
+/// Length of the longest side of a saved gif (the other side follows the image's shape)
 pub const GIF_RESOLUTION: u32 = 400;
 pub const GIF_SPEED: f32 = 1.5;
 pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
@@ -61,16 +62,12 @@ struct EncoderWorker {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_worker(mut encoder: gif::Encoder<Vec<u8>>) -> EncoderWorker {
+fn spawn_worker(mut encoder: gif::Encoder<Vec<u8>>, size: (u32, u32)) -> EncoderWorker {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
     let handle = std::thread::spawn(move || {
         for indices in rx {
-            let mut frame = gif::Frame::from_indexed_pixels(
-                GIF_RESOLUTION as u16,
-                GIF_RESOLUTION as u16,
-                indices,
-                None,
-            );
+            let mut frame =
+                gif::Frame::from_indexed_pixels(size.0 as u16, size.1 as u16, indices, None);
             frame.delay = frame_delay_cs();
             if let Err(e) = encoder.write_frame(&frame) {
                 return Err(e.to_string());
@@ -279,6 +276,8 @@ pub struct GifRecorder {
     pub status: GifStatus,
     pub encoder: Option<gif::Encoder<Vec<u8>>>, // web build only; native uses the worker
     pub palette: Option<NeuQuant>,
+    /// Width and height of the gif being recorded (set by `init_encoder`)
+    size: (u32, u32),
     pub frame_count: u32, // frames captured so far
     written: u32,         // frames handed to the encoder
     inflight: VecDeque<InFlight>,
@@ -300,6 +299,7 @@ impl GifRecorder {
             status: GifStatus::None,
             encoder: None,
             palette: None,
+            size: (GIF_RESOLUTION, GIF_RESOLUTION),
             frame_count: 0,
             written: 0,
             inflight: VecDeque::new(),
@@ -362,8 +362,8 @@ impl GifRecorder {
     }
 
     fn read_indices(&self, inflight: &InFlight) -> Vec<u8> {
-        let w = GIF_RESOLUTION as usize;
-        let h = GIF_RESOLUTION as usize;
+        let w = self.size.0 as usize;
+        let h = self.size.1 as usize;
         let mapped = inflight.buffer.slice(..).get_mapped_range();
         let out = if inflight.indexed {
             mapped[..w * h].to_vec()
@@ -397,12 +397,8 @@ impl GifRecorder {
     #[cfg(target_arch = "wasm32")]
     fn submit_frame(&mut self, indices: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
         let encoder = self.encoder.as_mut().ok_or("No encoder")?;
-        let mut frame = gif::Frame::from_indexed_pixels(
-            GIF_RESOLUTION as u16,
-            GIF_RESOLUTION as u16,
-            indices,
-            None,
-        );
+        let mut frame =
+            gif::Frame::from_indexed_pixels(self.size.0 as u16, self.size.1 as u16, indices, None);
         frame.delay = frame_delay_cs();
         encoder.write_frame(&frame)?;
         self.written += 1;
@@ -424,10 +420,13 @@ impl GifRecorder {
         }
     }
 
+    /// `size`: width and height of the gif (the same as the canvas that gets captured)
     pub fn init_encoder(
         &mut self,
         active_colors: &[SeedColor],
+        size: (u32, u32),
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.size = size;
         let colors = active_colors
             .iter()
             .flat_map(|s| {
@@ -438,8 +437,8 @@ impl GifRecorder {
         let gif_palette = NeuQuant::new(GIF_PALETTE_SAMPLEFAC, 256, &colors);
         let mut encoder = gif::Encoder::new(
             vec![],
-            GIF_RESOLUTION as u16,
-            GIF_RESOLUTION as u16,
+            size.0 as u16,
+            size.1 as u16,
             &gif_palette.color_map_rgb(),
         )?;
         encoder.set_repeat(gif::Repeat::Infinite)?;
@@ -447,7 +446,7 @@ impl GifRecorder {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.worker = Some(spawn_worker(encoder));
+            self.worker = Some(spawn_worker(encoder, size));
             self.encoder = None;
             self.gpu = None; // rebuilt with the new palette on first frame
         }

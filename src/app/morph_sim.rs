@@ -9,7 +9,10 @@ use crate::app::{SeedColor, SeedPos, preset::Preset};
 use crate::app::preset::UnprocessedPreset;
 
 // const DST_FORCE: f32 = 0.2;
-pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
+/// `canvas` is the size (in screen pixels) of the area the cells move around in; it should
+/// have the same aspect ratio as the preset's image.
+pub fn init_image(canvas: (u32, u32), source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
+    let (grid_w, grid_h) = (source.inner.width as usize, source.inner.height as usize);
     let imgpath = image::ImageBuffer::from_vec(
         source.inner.width,
         source.inner.height,
@@ -18,11 +21,12 @@ pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedC
     .unwrap();
     let assignments = source.assignments;
 
-    let (seeds, colors, seeds_n) = init_colors(sidelen, imgpath);
+    let (seeds, colors, seeds_n) = init_colors(canvas, imgpath);
     let mut sim = Sim::new(source.inner.name);
+    sim.set_grid(grid_w, grid_h);
     sim.cells = vec![CellBody::new(0.0, 0.0, 0.0, 0.0, 0.0); seeds_n];
 
-    sim.set_assignments(assignments, sidelen);
+    sim.set_assignments(assignments, canvas);
     for cell in &mut sim.cells {
         cell.dst_force = 0.13;
     }
@@ -31,24 +35,26 @@ pub fn init_image(sidelen: u32, source: Preset) -> (u32, Vec<SeedPos>, Vec<SeedC
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn init_canvas(
-    sidelen: u32,
+    canvas: (u32, u32),
     source: UnprocessedPreset,
 ) -> (u32, Vec<SeedPos>, Vec<SeedColor>, Sim) {
     use crate::app::calculate::drawing_process::DRAWING_CANVAS_SIZE;
+    let (grid_w, grid_h) = (source.width as usize, source.height as usize);
     let imgpath =
         image::ImageBuffer::from_vec(source.width, source.height, source.source_img).unwrap();
     let assignments = (0..(DRAWING_CANVAS_SIZE * DRAWING_CANVAS_SIZE)).collect::<Vec<usize>>();
 
-    let (seeds, colors, seeds_n) = init_colors(sidelen, imgpath);
+    let (seeds, colors, seeds_n) = init_colors(canvas, imgpath);
     let mut sim = Sim::new(source.name);
+    sim.set_grid(grid_w, grid_h);
     sim.cells = vec![CellBody::new(0.0, 0.0, 0.0, 0.0, 0.0); seeds_n];
 
-    sim.set_assignments(assignments, sidelen);
+    sim.set_assignments(assignments, canvas);
     (seeds_n as u32, seeds, colors, sim)
 }
 
 fn init_colors(
-    sidelen: u32,
+    canvas: (u32, u32),
     source: ImageBuffer<image::Rgb<u8>, Vec<u8>>,
 ) -> (Vec<SeedPos>, Vec<SeedColor>, usize) {
     let mut seeds = Vec::new();
@@ -57,12 +63,12 @@ fn init_colors(
     let width = source.width() as usize;
     let height = source.height() as usize;
 
-    assert_eq!(width, height);
-
     let seeds_n = width * height;
-    let pixelsize = sidelen as f32 / width as f32;
+    // cells are square: the canvas has the image's aspect ratio, so this is the same
+    // whether it is worked out from the width or from the height
+    let pixelsize = canvas.0 as f32 / width as f32;
 
-    for y in 0..width {
+    for y in 0..height {
         for x in 0..width {
             let p = source.get_pixel(x as u32, y as u32);
             seeds.push(SeedPos {
@@ -199,7 +205,8 @@ impl CellBody {
         self.age += 1;
     }
 
-    fn apply_dst_force(&mut self, pos: &SeedPos, sidelen: f32) {
+    /// `scale`: size of the canvas (its longest side) that distances are measured against
+    fn apply_dst_force(&mut self, pos: &SeedPos, scale: f32) {
         let elapsed = self.age as f32 / 60.0;
         let factor = if self.dst_force == 0.0 {
             0.1
@@ -211,23 +218,24 @@ impl CellBody {
         let dy = self.dsty - pos.xy[1];
         let dist = (dx * dx + dy * dy).sqrt();
 
-        self.accx += (dx * dist * factor) / sidelen;
-        self.accy += (dy * dist * factor) / sidelen;
+        self.accx += (dx * dist * factor) / scale;
+        self.accy += (dy * dist * factor) / scale;
     }
 
-    fn apply_wall_force(&mut self, pos: &SeedPos, sidelen: f32, pixel_size: f32) {
+    fn apply_wall_force(&mut self, pos: &SeedPos, canvas: (f32, f32), pixel_size: f32) {
         let personal_space = pixel_size * PERSONAL_SPACE * 0.5;
+        let (canvas_w, canvas_h) = canvas;
 
         if pos.xy[0] < personal_space {
             self.accx += (personal_space - pos.xy[0]) / personal_space;
-        } else if pos.xy[0] > sidelen - personal_space {
-            self.accx -= (pos.xy[0] - (sidelen - personal_space)) / personal_space;
+        } else if pos.xy[0] > canvas_w - personal_space {
+            self.accx -= (pos.xy[0] - (canvas_w - personal_space)) / personal_space;
         }
 
         if pos.xy[1] < personal_space {
             self.accy += (personal_space - pos.xy[1]) / personal_space;
-        } else if pos.xy[1] > sidelen - personal_space {
-            self.accy -= (pos.xy[1] - (sidelen - personal_space)) / personal_space;
+        } else if pos.xy[1] > canvas_h - personal_space {
+            self.accy -= (pos.xy[1] - (canvas_h - personal_space)) / personal_space;
         }
     }
 }
@@ -235,6 +243,9 @@ impl CellBody {
 pub struct Sim {
     //elapsed_frames: u32,
     pub cells: Vec<CellBody>,
+    /// How many cells there are per row / column of the image (`grid_w * grid_h == cells.len()`)
+    grid_w: usize,
+    grid_h: usize,
     name: String,
     reversed: bool,
 
@@ -277,9 +288,11 @@ struct StepCtx<'a> {
     /// `grid_start[b]..grid_start[b + 1]` is the slice of `grid_items` that lives in bucket `b`
     grid_start: &'a [u32],
     items: &'a [Item],
-    grid_n: usize,
+    grid_w: usize,
+    grid_h: usize,
     pixel_size: f32,
-    sidelen: f32,
+    /// size of the canvas the cells live in
+    canvas: (f32, f32),
 }
 
 impl StepCtx<'_> {
@@ -292,8 +305,8 @@ impl StepCtx<'_> {
             let pos_i = self.positions[i];
             let mut me = self.cells[i];
 
-            me.apply_wall_force(&pos_i, self.sidelen, self.pixel_size);
-            me.apply_dst_force(&pos_i, self.sidelen);
+            me.apply_wall_force(&pos_i, self.canvas, self.pixel_size);
+            me.apply_dst_force(&pos_i, self.canvas.0.max(self.canvas.1));
 
             let col = (pos_i.xy[0] / self.pixel_size) as usize;
             let row = (pos_i.xy[1] / self.pixel_size) as usize;
@@ -305,14 +318,14 @@ impl StepCtx<'_> {
             let mut avg_yvel = 0.0;
             let mut count = 0.0;
             let c0 = col.saturating_sub(1);
-            let c1 = (col + 1).min(self.grid_n - 1);
+            let c1 = (col + 1).min(self.grid_w - 1);
             let r0 = row.saturating_sub(1);
-            let r1 = (row + 1).min(self.grid_n - 1);
+            let r1 = (row + 1).min(self.grid_h - 1);
             if c0 <= c1 {
                 for r in r0..=r1 {
                     // buckets c0..=c1 of one row are adjacent, so they form one slice
-                    let from = self.grid_start[r * self.grid_n + c0] as usize;
-                    let to = self.grid_start[r * self.grid_n + c1 + 1] as usize;
+                    let from = self.grid_start[r * self.grid_w + c0] as usize;
+                    let to = self.grid_start[r * self.grid_w + c1 + 1] as usize;
                     for it in &self.items[from..to] {
                         if it.id as usize == i {
                             continue;
@@ -380,6 +393,8 @@ impl Sim {
 
         Self {
             cells: Vec::new(),
+            grid_w: 0,
+            grid_h: 0,
             //elapsed_frames: 0,
             name,
             reversed: false,
@@ -409,6 +424,23 @@ impl Sim {
         self.name.clone()
     }
 
+    /// Tells the sim how the cells are laid out in the image (cells per row, cells per column).
+    pub fn set_grid(&mut self, width: usize, height: usize) {
+        self.grid_w = width;
+        self.grid_h = height;
+    }
+
+    /// Cells per row and per column (falls back to a square if no layout was set).
+    fn grid(&self) -> (usize, usize) {
+        let n = self.cells.len();
+        if self.grid_w > 0 && self.grid_w * self.grid_h == n {
+            (self.grid_w, self.grid_h)
+        } else {
+            let side = ((n as f32).sqrt() as usize).max(1);
+            (side, side)
+        }
+    }
+
     // pub fn source_path(&self) -> PathBuf {
     //     self.source.clone()
     // }
@@ -423,14 +455,14 @@ impl Sim {
         self.reversed = !self.reversed;
     }
 
-    pub fn update(&mut self, positions: &mut [SeedPos], sidelen: u32) {
+    /// `canvas`: size of the area the cells move in (same aspect ratio as the image)
+    pub fn update(&mut self, positions: &mut [SeedPos], canvas: (u32, u32)) {
         let n = self.cells.len();
         if n == 0 {
             return;
         }
-        let grid_size = (n as f32).sqrt();
-        let grid_n = grid_size as usize;
-        let pixel_size = sidelen as f32 / grid_size;
+        let (grid_w, grid_h) = self.grid();
+        let pixel_size = canvas.0 as f32 / grid_w as f32;
 
         // 1. Sort the cells into a uniform grid (counting sort into reusable flat buffers;
         //    the old version allocated one Vec per cell on every single step).
@@ -441,8 +473,9 @@ impl Sim {
             let x = p.xy[0] / pixel_size;
             let y = p.xy[1] / pixel_size;
 
-            let index = (y.floor().clamp(0.0, grid_size - 1.0) * grid_size) as usize
-                + (x.floor().clamp(0.0, grid_size - 1.0) as usize);
+            let row = y.floor().clamp(0.0, (grid_h - 1) as f32) as usize;
+            let col = x.floor().clamp(0.0, (grid_w - 1) as f32) as usize;
+            let index = row * grid_w + col;
             self.bucket[i] = index as u32;
             self.grid_start[index + 1] += 1;
         }
@@ -483,9 +516,10 @@ impl Sim {
                 positions: &*positions,
                 grid_start: &self.grid_start,
                 items: &self.items,
-                grid_n,
+                grid_w,
+                grid_h,
                 pixel_size,
-                sidelen: sidelen as f32,
+                canvas: (canvas.0 as f32, canvas.1 as f32),
             };
 
             #[allow(unused_mut)]
@@ -535,15 +569,15 @@ impl Sim {
         self.steps += 1;
     }
 
-    pub fn set_assignments(&mut self, assignments: Vec<usize>, sidelen: u32) {
-        let width = (self.cells.len() as f32).sqrt();
-        let pixelsize = sidelen as f32 / width;
+    pub fn set_assignments(&mut self, assignments: Vec<usize>, canvas: (u32, u32)) {
+        let width = self.grid().0;
+        let pixelsize = canvas.0 as f32 / width as f32;
 
         for (dst_idx, src_idx) in assignments.iter().enumerate() {
-            let src_x = (src_idx % width as usize) as f32;
-            let src_y = (src_idx / width as usize) as f32;
-            let dst_x = (dst_idx % width as usize) as f32;
-            let dst_y = (dst_idx / width as usize) as f32;
+            let src_x = (src_idx % width) as f32;
+            let src_y = (src_idx / width) as f32;
+            let dst_x = (dst_idx % width) as f32;
+            let dst_y = (dst_idx / width) as f32;
             let prev = self.cells[*src_idx];
 
             self.cells[*src_idx] = CellBody::new(
@@ -649,7 +683,7 @@ impl ObamifyApp {
             if done > 0 && over_budget(&c, budget, done) {
                 break;
             }
-            sim.update(&mut self.seeds, self.size.0);
+            sim.update(&mut self.seeds, self.size);
             sim.push_snapshot(&self.seeds);
             done += 1;
         }

@@ -68,7 +68,10 @@ pub enum GuiMode {
 }
 
 use crate::app::{calculate::ProgressMsg, morph_sim::Sim, preset::UnprocessedPreset};
-use crate::app::{calculate::util::GenerationSettings, preset::Preset};
+use crate::app::{
+    calculate::util::{GenerationSettings, fit_dims},
+    preset::Preset,
+};
 
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::closure::Closure;
@@ -239,7 +242,17 @@ impl ObamifyApp {
         source: Preset,
         change_index: usize,
     ) {
-        let (seed_count, mut seeds, colors, mut sim) = morph_sim::init_image(self.size.0, source);
+        // The canvas takes the shape of the preset's image (keeping the current longest side),
+        // so images that are not square are not squashed or stretched.
+        let canvas = fit_dims(
+            source.inner.width,
+            source.inner.height,
+            self.size.0.max(self.size.1),
+        );
+        if canvas != self.size {
+            self.resize_textures(device, canvas, false);
+        }
+        let (seed_count, mut seeds, colors, mut sim) = morph_sim::init_image(self.size, source);
         sim.prepare_play(&mut seeds, self.reverse);
         self.apply_sim_init(device, queue, seed_count, seeds, colors, sim);
         self.gui.current_preset = change_index;
@@ -252,7 +265,7 @@ impl ObamifyApp {
         queue: &wgpu::Queue,
         source: &UnprocessedPreset,
     ) {
-        let (seed_count, seeds, colors, sim) = morph_sim::init_canvas(self.size.0, source.clone());
+        let (seed_count, seeds, colors, sim) = morph_sim::init_canvas(self.size, source.clone());
         self.apply_sim_init(device, queue, seed_count, seeds, colors, sim);
     }
 
@@ -263,7 +276,6 @@ impl ObamifyApp {
             .expect("eframe must be built with the 'wgpu' feature and Renderer::Wgpu")
             .clone();
         let device = &rs.device;
-        let size = (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION);
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         // get all folders in ../presets
@@ -288,8 +300,13 @@ impl ObamifyApp {
         )
         .gen_range(0..presets.len() as u64) as usize;
 
+        let size = fit_dims(
+            presets[random_preset].inner.width,
+            presets[random_preset].inner.height,
+            DEFAULT_RESOLUTION,
+        );
         let (seed_count, seeds, colors, sim) =
-            morph_sim::init_image(size.0, presets[random_preset].clone());
+            morph_sim::init_image(size, presets[random_preset].clone());
 
         // === Buffers ===
         let seed_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1582,8 +1599,26 @@ impl ObamifyApp {
     fn stop_recording_gif(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.gif_recorder.stop();
         self.gui.animate = false;
-        self.resize_textures(device, (DEFAULT_RESOLUTION, DEFAULT_RESOLUTION), false);
+        self.resize_to_current_preset(device, DEFAULT_RESOLUTION);
         self.reset_sim(device, queue);
+    }
+
+    /// Size (in pixels) of the current preset's image: `(width, height)`.
+    pub(crate) fn current_preset_dims(&self) -> (u32, u32) {
+        let inner = &self.gui.presets[self.gui.current_preset].inner;
+        (inner.width, inner.height)
+    }
+
+    /// Canvas size that has the current preset's shape, with its longest side `long_side` long.
+    pub(crate) fn canvas_for_current_preset(&self, long_side: u32) -> (u32, u32) {
+        let (w, h) = self.current_preset_dims();
+        fit_dims(w, h, long_side)
+    }
+
+    /// Resizes the canvas to the current preset's shape (longest side `long_side`).
+    pub(crate) fn resize_to_current_preset(&mut self, device: &wgpu::Device, long_side: u32) {
+        let size = self.canvas_for_current_preset(long_side);
+        self.resize_textures(device, size, false);
     }
 
     fn reset_sim(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -1738,6 +1773,12 @@ impl ObamifyApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn init_canvas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // the drawing canvas is always square, whatever shape the last preset had
+        let long_side = self.size.0.max(self.size.1);
+        if self.size != (long_side, long_side) {
+            self.resize_textures(device, (long_side, long_side), false);
+        }
+
         let blank = image::load_from_memory(include_bytes!("./app/calculate/blank.png"))
             .unwrap()
             .to_rgba8();
