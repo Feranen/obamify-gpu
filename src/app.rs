@@ -99,6 +99,11 @@ pub struct ObamifyApp {
 
     // Seeds CPU copy
     seeds: Vec<SeedPos>,
+    // Live playback: the previous physics step and the blended positions that get drawn,
+    // plus the fraction of a step that is left over between two frames.
+    prev_seeds: Vec<SeedPos>,
+    render_seeds: Vec<SeedPos>,
+    morph_accum: f64,
     colors: Arc<RwLock<Vec<SeedColor>>>,
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -109,6 +114,7 @@ pub struct ObamifyApp {
 
     // GPU resources (lifetime tied to eframe's RenderState device)
     // Buffers
+    #[allow(dead_code)] // no shader reads it (positions go through `seed_tex`)
     seed_buf: wgpu::Buffer,
     color_buf: wgpu::Buffer,
     params_common_buf: wgpu::Buffer,
@@ -753,6 +759,9 @@ impl ObamifyApp {
             seed_count,
 
             seeds,
+            prev_seeds: Vec::new(),
+            render_seeds: Vec::new(),
+            morph_accum: 0.0,
             colors: Arc::new(RwLock::new(colors)),
             #[cfg(not(target_arch = "wasm32"))]
             pixeldata: Arc::new(RwLock::new(
@@ -1060,35 +1069,60 @@ impl ObamifyApp {
     }
 
     fn update_seed_texture_data(&self, queue: &wgpu::Queue, seeds: &[SeedPos]) {
-        // Update seed texture data without recreating the texture
-        const TEX_WIDTH: u32 = 1024;
-        let tex_height = self.seed_count.div_ceil(TEX_WIDTH);
+        // `SeedPos` is exactly one Rg32Float texel, so the slice is uploaded as it is: whole
+        // rows first, then the partial last row. (No temporary buffer; at a million cells the
+        // old per-frame copy was a noticeable cost.)
+        const TEX_WIDTH: usize = 1024;
+        let n = (self.seed_count as usize).min(seeds.len());
+        let full_rows = n / TEX_WIDTH;
+        let rem = n % TEX_WIDTH;
 
-        let mut data = vec![0.0f32; (TEX_WIDTH * tex_height * 2) as usize];
-        for (i, seed) in seeds.iter().enumerate() {
-            data[i * 2] = seed.xy[0];
-            data[i * 2 + 1] = seed.xy[1];
+        if full_rows > 0 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.seed_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&seeds[..full_rows * TEX_WIDTH]),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(TEX_WIDTH as u32 * 8), // 2 floats * 4 bytes per pixel
+                    rows_per_image: Some(full_rows as u32),
+                },
+                wgpu::Extent3d {
+                    width: TEX_WIDTH as u32,
+                    height: full_rows as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
         }
-
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.seed_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(TEX_WIDTH * 8), // 2 floats * 4 bytes per pixel
-                rows_per_image: Some(tex_height),
-            },
-            wgpu::Extent3d {
-                width: TEX_WIDTH,
-                height: tex_height,
-                depth_or_array_layers: 1,
-            },
-        );
+        if rem > 0 {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.seed_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: full_rows as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytemuck::cast_slice(&seeds[full_rows * TEX_WIDTH..n]),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rem as u32 * 8),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: rem as u32,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
 
     fn make_color_lookup_texture(

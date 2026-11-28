@@ -1,6 +1,5 @@
 (I made Claude do all work, because I can)
-
-[(try it here)](https://obamify.com/) 
+ 
 # obamify
 revolutionary new technology that turns any image into obama
 

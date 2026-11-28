@@ -2,6 +2,7 @@ use std::mem;
 
 use image::ImageBuffer;
 
+use crate::ObamifyApp;
 use crate::app::{SeedColor, SeedPos, preset::Preset};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -101,6 +102,26 @@ pub struct CellBody {
 const PERSONAL_SPACE: f32 = 0.95;
 const MAX_VELOCITY: f32 = 6.0;
 const ALIGNMENT_FACTOR: f32 = 0.8;
+
+/// Physics steps in one complete morph. The "morph length" slider decides over how many
+/// real seconds (or gif frames) these steps are spread, so it directly sets the morph speed.
+pub const MORPH_STEPS: u32 = 960;
+/// A few extra steps after `MORPH_STEPS` so stragglers can settle; then the live preview
+/// stops simulating (no CPU use once the morph is done).
+pub const MORPH_SETTLE_STEPS: u32 = 240;
+
+/// Below this many cells, spawning threads costs more than it saves.
+const PARALLEL_MIN_CELLS: usize = 50_000;
+
+/// Live preview: the most physics steps we run in one UI frame...
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STEPS_PER_FRAME: u32 = 64;
+#[cfg(target_arch = "wasm32")]
+const MAX_STEPS_PER_FRAME: u32 = 6;
+/// ...and (native only) the most time we spend on them. If the machine can't keep up the
+/// morph slows down a little instead of freezing the UI.
+#[cfg(not(target_arch = "wasm32"))]
+const STEP_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
 
 fn factor_curve(x: f32) -> f32 {
     (x * x * x).min(1000.0)
@@ -226,15 +247,128 @@ pub struct Sim {
     pub cells: Vec<CellBody>,
     name: String,
     reversed: bool,
+
+    /// Physics steps since the morph was (re)started.
+    pub steps: u32,
+    threads: usize,
+
+    // Scratch buffers that live as long as the sim, so a step never allocates.
+    bucket: Vec<u32>,
+    grid_start: Vec<u32>,
+    grid_cursor: Vec<u32>,
+    grid_items: Vec<u32>,
+    acc_out: Vec<[f32; 2]>,
+}
+
+/// Everything the force pass reads. All shared, read-only -> safe to hand to many threads.
+#[derive(Clone, Copy)]
+struct StepCtx<'a> {
+    cells: &'a [CellBody],
+    positions: &'a [SeedPos],
+    /// `grid_start[b]..grid_start[b + 1]` is the slice of `grid_items` that lives in bucket `b`
+    grid_start: &'a [u32],
+    grid_items: &'a [u32],
+    grid_n: usize,
+    pixel_size: f32,
+    sidelen: f32,
+}
+
+impl StepCtx<'_> {
+    /// Computes the total acceleration of cells `first..first + out.len()` (wall + destination
+    /// + neighbours + alignment). Same maths as the original single-threaded loop, but every
+    /// cell only writes its own result, so ranges can run on different threads.
+    fn run(&self, first: usize, out: &mut [[f32; 2]]) {
+        for (k, slot) in out.iter_mut().enumerate() {
+            let i = first + k;
+            let pos_i = self.positions[i];
+            let mut me = self.cells[i];
+
+            me.apply_wall_force(&pos_i, self.sidelen, self.pixel_size);
+            me.apply_dst_force(&pos_i, self.sidelen);
+
+            let col = (pos_i.xy[0] / self.pixel_size) as usize;
+            let row = (pos_i.xy[1] / self.pixel_size) as usize;
+            let mut avg_xvel = 0.0;
+            let mut avg_yvel = 0.0;
+            let mut count = 0.0;
+            for dy in 0..=2 {
+                for dx in 0..=2 {
+                    if col + dx == 0
+                        || row + dy == 0
+                        || col + dx >= self.grid_n
+                        || row + dy >= self.grid_n
+                    {
+                        continue;
+                    }
+                    let ncol = col + dx - 1;
+                    let nrow = row + dy - 1;
+                    let nindex = nrow * self.grid_n + ncol;
+                    let from = self.grid_start[nindex] as usize;
+                    let to = self.grid_start[nindex + 1] as usize;
+                    for &other in &self.grid_items[from..to] {
+                        let other = other as usize;
+                        if other == i {
+                            continue;
+                        }
+                        let other_pos = self.positions[other];
+                        let weight = me.apply_neighbour_force(&pos_i, &other_pos, self.pixel_size);
+
+                        if me.stroke_id == self.cells[other].stroke_id {
+                            // stronger attraction to same stroke
+                            me.apply_stroke_attraction(pos_i, other_pos, weight);
+                        }
+
+                        avg_xvel += self.cells[other].velx * weight;
+                        avg_yvel += self.cells[other].vely * weight;
+                        count += weight;
+                    }
+                }
+            }
+
+            if count > 0.0 {
+                avg_xvel /= count;
+                avg_yvel /= count;
+
+                me.accx += (avg_xvel - me.velx) * ALIGNMENT_FACTOR;
+                me.accy += (avg_yvel - me.vely) * ALIGNMENT_FACTOR;
+            }
+
+            *slot = [me.accx, me.accy];
+        }
+    }
+}
+
+/// Applies the accelerations and moves the cells.
+fn integrate(cells: &mut [CellBody], positions: &mut [SeedPos], acc: &[[f32; 2]]) {
+    for ((cell, pos), a) in cells.iter_mut().zip(positions.iter_mut()).zip(acc) {
+        cell.accx = a[0];
+        cell.accy = a[1];
+        cell.update(pos);
+    }
 }
 
 impl Sim {
     pub fn new(name: String) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16);
+        #[cfg(target_arch = "wasm32")]
+        let threads = 1;
+
         Self {
             cells: Vec::new(),
             //elapsed_frames: 0,
             name,
             reversed: false,
+            steps: 0,
+            threads,
+            bucket: Vec::new(),
+            grid_start: Vec::new(),
+            grid_cursor: Vec::new(),
+            grid_items: Vec::new(),
+            acc_out: Vec::new(),
         }
     }
 
@@ -252,87 +386,112 @@ impl Sim {
             mem::swap(&mut cell.srcy, &mut cell.dsty);
             cell.age = 0;
         }
+        self.steps = 0;
         self.reversed = !self.reversed;
     }
 
     pub fn update(&mut self, positions: &mut [SeedPos], sidelen: u32) {
-        let grid_size = (self.cells.len() as f32).sqrt();
+        let n = self.cells.len();
+        if n == 0 {
+            return;
+        }
+        let grid_size = (n as f32).sqrt();
+        let grid_n = grid_size as usize;
         let pixel_size = sidelen as f32 / grid_size;
-        //dbg!(grid_size, pixel_size);
 
-        let mut grid = vec![vec![]; self.cells.len()];
-
+        // 1. Sort the cells into a uniform grid (counting sort into reusable flat buffers;
+        //    the old version allocated one Vec per cell on every single step).
+        self.bucket.resize(n, 0);
+        self.grid_start.clear();
+        self.grid_start.resize(n + 1, 0);
         for (i, p) in positions.iter().enumerate() {
             let x = p.xy[0] / pixel_size;
             let y = p.xy[1] / pixel_size;
 
             let index = (y.floor().clamp(0.0, grid_size - 1.0) * grid_size) as usize
                 + (x.floor().clamp(0.0, grid_size - 1.0) as usize);
-            //
-            grid[index].push(i);
+            self.bucket[i] = index as u32;
+            self.grid_start[index + 1] += 1;
+        }
+        for k in 0..n {
+            self.grid_start[k + 1] += self.grid_start[k];
+        }
+        self.grid_cursor.clear();
+        self.grid_cursor.extend_from_slice(&self.grid_start[..n]);
+        self.grid_items.resize(n, 0);
+        for i in 0..n {
+            let b = self.bucket[i] as usize;
+            let slot = self.grid_cursor[b] as usize;
+            self.grid_items[slot] = i as u32;
+            self.grid_cursor[b] += 1;
         }
 
-        for (i, cell) in self.cells.iter_mut().enumerate() {
-            cell.apply_wall_force(&positions[i], sidelen as f32, pixel_size);
-            cell.apply_dst_force(&positions[i], sidelen as f32);
-        }
+        let threads = if n >= PARALLEL_MIN_CELLS {
+            self.threads
+        } else {
+            1
+        };
+        let _ = threads; // only read on native
 
-        for i in 0..self.cells.len() {
-            let pos = positions[i].xy;
-            let col = (pos[0] / pixel_size) as usize;
-            let row = (pos[1] / pixel_size) as usize;
-            let mut avg_xvel = 0.0;
-            let mut avg_yvel = 0.0;
-            let mut count = 0.0;
-            for dy in 0..=2 {
-                for dx in 0..=2 {
-                    if col + dx == 0
-                        || row + dy == 0
-                        || col + dx >= grid_size as usize
-                        || row + dy >= grid_size as usize
-                    {
-                        continue;
-                    }
-                    let ncol = col + dx - 1;
-                    let nrow = row + dy - 1;
-                    let nindex = nrow * (grid_size as usize) + ncol;
-                    for other in grid[nindex].iter() {
-                        if other == &i {
-                            continue;
+        // 2. Forces for every cell (multi-threaded for big resolutions).
+        let mut out = std::mem::take(&mut self.acc_out);
+        out.resize(n, [0.0, 0.0]);
+        {
+            let ctx = StepCtx {
+                cells: &self.cells,
+                positions: &*positions,
+                grid_start: &self.grid_start,
+                grid_items: &self.grid_items,
+                grid_n,
+                pixel_size,
+                sidelen: sidelen as f32,
+            };
+
+            #[allow(unused_mut)]
+            let mut done = false;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if threads > 1 {
+                    let chunk = n.div_ceil(threads);
+                    std::thread::scope(|s| {
+                        for (ci, out_chunk) in out.chunks_mut(chunk).enumerate() {
+                            s.spawn(move || ctx.run(ci * chunk, out_chunk));
                         }
-                        let other_cell = positions[*other];
-                        let weight = self.cells[i].apply_neighbour_force(
-                            &positions[i],
-                            &other_cell,
-                            pixel_size,
-                        );
-
-                        if self.cells[i].stroke_id == self.cells[*other].stroke_id
-                        // && self.cells[i].stroke_id != 0
-                        {
-                            // stronger attraction to same stroke
-                            self.cells[i].apply_stroke_attraction(positions[i], other_cell, weight);
-                        }
-
-                        avg_xvel += self.cells[*other].velx * weight;
-                        avg_yvel += self.cells[*other].vely * weight;
-                        count += weight;
-                    }
+                    });
+                    done = true;
                 }
             }
-
-            if count > 0.0 {
-                avg_xvel /= count;
-                avg_yvel /= count;
-
-                self.cells[i].accx += (avg_xvel - self.cells[i].velx) * ALIGNMENT_FACTOR;
-                self.cells[i].accy += (avg_yvel - self.cells[i].vely) * ALIGNMENT_FACTOR;
+            if !done {
+                ctx.run(0, &mut out);
             }
         }
 
-        for (index, cell) in self.cells.iter_mut().enumerate() {
-            cell.update(&mut positions[index]);
+        // 3. Apply the accelerations and move.
+        #[allow(unused_mut)]
+        let mut integrated = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if threads > 1 {
+                let chunk = n.div_ceil(threads);
+                std::thread::scope(|s| {
+                    for ((cells, pos), acc) in self
+                        .cells
+                        .chunks_mut(chunk)
+                        .zip(positions.chunks_mut(chunk))
+                        .zip(out.chunks(chunk))
+                    {
+                        s.spawn(move || integrate(cells, pos, acc));
+                    }
+                });
+                integrated = true;
+            }
         }
+        if !integrated {
+            integrate(&mut self.cells, positions, &out);
+        }
+
+        self.acc_out = out;
+        self.steps += 1;
     }
 
     pub fn set_assignments(&mut self, assignments: Vec<usize>, sidelen: u32) {
@@ -360,6 +519,7 @@ impl Sim {
     }
 
     pub(crate) fn prepare_play(&mut self, positions: &mut [SeedPos], reverse: bool) {
+        self.steps = 0;
         if self.reversed == reverse {
             for (i, cell) in self.cells.iter_mut().enumerate() {
                 positions[i].xy[0] = cell.srcx;
@@ -383,3 +543,80 @@ impl Sim {
 //         .to_string_lossy()
 //         .into_owned()
 // }
+
+// ---------------------------------------------------------------- live playback pacing
+
+impl ObamifyApp {
+    /// Advances the live preview by `dt` seconds of real time.
+    ///
+    /// A whole morph is `MORPH_STEPS` physics steps and the "morph length" slider says how many
+    /// seconds those steps last, so the slider sets the speed. Steps are run at a fixed
+    /// rate and the picture is interpolated between the last two steps, so motion stays smooth
+    /// at any refresh rate and at any morph length (even when there is less than one step per
+    /// frame).
+    ///
+    /// Returns true when `render_seeds` holds the positions to draw instead of `seeds`.
+    pub(crate) fn advance_morph(&mut self, dt: f32) -> bool {
+        let n = self.seeds.len();
+        if self.prev_seeds.len() != n || self.render_seeds.len() != n {
+            self.prev_seeds = self.seeds.clone();
+            self.render_seeds = self.seeds.clone();
+            self.morph_accum = 0.0;
+        }
+        if self.sim.steps == 0 {
+            // fresh start: nothing to blend with yet
+            self.prev_seeds.copy_from_slice(&self.seeds);
+        }
+
+        let end = MORPH_STEPS + MORPH_SETTLE_STEPS;
+        if self.sim.steps >= end {
+            self.morph_accum = 0.0;
+            return false;
+        }
+
+        let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
+        let steps_per_sec = MORPH_STEPS as f64 / secs;
+        self.morph_accum += (dt as f64).clamp(0.0, 0.1) * steps_per_sec;
+
+        let due = (self.morph_accum.floor() as u32)
+            .min(MAX_STEPS_PER_FRAME)
+            .min(end - self.sim.steps);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
+        let mut done = 0u32;
+        while done < due {
+            self.prev_seeds.copy_from_slice(&self.seeds);
+            self.sim.update(&mut self.seeds, self.size.0);
+            done += 1;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if started.elapsed() > STEP_TIME_BUDGET {
+                    break;
+                }
+            }
+        }
+        // Keep only the fractional part. If we ran out of time budget the backlog is dropped
+        // (the morph runs a bit slower) instead of snowballing.
+        self.morph_accum = (self.morph_accum - done as f64).clamp(0.0, 0.999);
+
+        if self.sim.steps >= end {
+            self.morph_accum = 0.0;
+            return false;
+        }
+        let alpha = self.morph_accum as f32;
+        if alpha <= 0.0 {
+            return false;
+        }
+        for ((out, a), b) in self
+            .render_seeds
+            .iter_mut()
+            .zip(self.prev_seeds.iter())
+            .zip(self.seeds.iter())
+        {
+            out.xy[0] = a.xy[0] + (b.xy[0] - a.xy[0]) * alpha;
+            out.xy[1] = a.xy[1] + (b.xy[1] - a.xy[1]) * alpha;
+        }
+        true
+    }
+}

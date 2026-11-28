@@ -1,18 +1,29 @@
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use color_quant::NeuQuant;
 
-use crate::{ObamifyApp, app::SeedColor};
+use crate::{
+    ObamifyApp,
+    app::{SeedColor, morph_sim::MORPH_STEPS},
+};
 
 pub const GIF_FRAMERATE: u32 = 8;
 pub const GIF_RESOLUTION: u32 = 400;
-pub const GIF_MAX_FRAMES: u32 = 140;
-pub const GIF_MIN_FRAMES: u32 = 100;
-pub const GIF_MAX_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 pub const GIF_SPEED: f32 = 1.5;
 pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
+/// Default morph length (also the default gif length): about the old 140 frames
+pub const MORPH_DEFAULT_SECONDS: f32 = 11.0;
+const MAX_INFLIGHT: usize = 4;
+
+fn frame_delay_cs() -> u16 {
+    ((100.0 / GIF_FRAMERATE as f32) / GIF_SPEED) as u16 // 1/100 s
+}
 
 #[derive(Clone, Debug)]
 pub enum GifStatus {
@@ -28,7 +39,6 @@ impl GifStatus {
     fn is_recording(&self) -> bool {
         matches!(self, GifStatus::Recording)
     }
-
     fn not_recording(&self) -> bool {
         matches!(self, GifStatus::None)
     }
@@ -37,16 +47,250 @@ impl GifStatus {
 struct InFlight {
     buffer: wgpu::Buffer,
     ready: Arc<AtomicBool>,
+    /// true: buffer holds palette indices made on the GPU
+    /// false: buffer holds padded RGBA (web build)
+    indexed: bool,
 }
+
+// ---------------------------------------------------------------- encoder thread (native)
+
+#[cfg(not(target_arch = "wasm32"))]
+struct EncoderWorker {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    handle: std::thread::JoinHandle<Result<Vec<u8>, String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_worker(mut encoder: gif::Encoder<Vec<u8>>) -> EncoderWorker {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
+    let handle = std::thread::spawn(move || {
+        for indices in rx {
+            let mut frame = gif::Frame::from_indexed_pixels(
+                GIF_RESOLUTION as u16,
+                GIF_RESOLUTION as u16,
+                indices,
+                None,
+            );
+            frame.delay = frame_delay_cs();
+            if let Err(e) = encoder.write_frame(&frame) {
+                return Err(e.to_string());
+            }
+        }
+        encoder.into_inner().map_err(|e| e.to_string())
+    });
+    EncoderWorker { tx, handle }
+}
+
+// ---------------------------------------------------------------- GPU quantizer (native)
+
+#[cfg(not(target_arch = "wasm32"))]
+const QUANT_SHADER: &str = r#"
+struct P { width: u32, height: u32, row_words: u32, total: u32 }
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read> pal: array<u32>;
+@group(0) @binding(3) var<storage, read_write> out: array<u32>;
+
+fn nearest(px: u32) -> u32 {
+    let r = i32(px & 255u);
+    let g = i32((px >> 8u) & 255u);
+    let b = i32((px >> 16u) & 255u);
+    var best = 0u;
+    var bd = 2147483647;
+    for (var i = 0u; i < 256u; i++) {
+        let c = pal[i];
+        let dr = r - i32(c & 255u);
+        let dg = g - i32((c >> 8u) & 255u);
+        let db = b - i32((c >> 16u) & 255u);
+        let d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let base = gid.x * 4u;
+    if (base >= p.total) { return; }
+    var packed = 0u;
+    for (var k = 0u; k < 4u; k++) {
+        let i = base + k;
+        if (i < p.total) {
+            let y = i / p.width;
+            let x = i % p.width;
+            let idx = nearest(src[y * p.row_words + x]);
+            packed |= idx << (8u * k);
+        }
+    }
+    out[gid.x] = packed;
+}
+"#;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuQuant {
+    pipeline: wgpu::ComputePipeline,
+    bind_group: wgpu::BindGroup,
+    src: wgpu::Buffer, // padded RGBA copy of the colour texture
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    out: wgpu::Buffer, // packed palette indices
+    out_bytes: u64,
+    groups: u32,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuQuant {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        palette_rgb: &[u8],
+    ) -> Self {
+        use wgpu::BufferUsages as U;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = (width * 4).div_ceil(align) * align;
+        let total = width * height;
+        let words = total.div_ceil(4);
+        let out_bytes = words as u64 * 4;
+
+        let mk = |label: &str, size: u64, usage: U| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let src = mk(
+            "gif src",
+            padded_bpr as u64 * height as u64,
+            U::STORAGE | U::COPY_DST,
+        );
+        let out = mk("gif out", out_bytes, U::STORAGE | U::COPY_SRC);
+        let pal_buf = mk("gif palette", 256 * 4, U::STORAGE | U::COPY_DST);
+        let params = mk("gif params", 16, U::UNIFORM | U::COPY_DST);
+
+        let n = (palette_rgb.len() / 3).max(1);
+        let pal_words: Vec<u32> = (0..256usize)
+            .map(|i| {
+                let k = if i < n { i } else { 0 };
+                let r = *palette_rgb.get(k * 3).unwrap_or(&0) as u32;
+                let g = *palette_rgb.get(k * 3 + 1).unwrap_or(&0) as u32;
+                let b = *palette_rgb.get(k * 3 + 2).unwrap_or(&0) as u32;
+                r | (g << 8) | (b << 16)
+            })
+            .collect();
+        queue.write_buffer(&pal_buf, 0, bytemuck::cast_slice(&pal_words));
+        let p: [u32; 4] = [width, height, padded_bpr / 4, total];
+        queue.write_buffer(&params, 0, bytemuck::cast_slice(&p));
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gif quantize"),
+            source: wgpu::ShaderSource::Wgsl(QUANT_SHADER.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gif quantize"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gif quantize"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: pal_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        });
+
+        println!("[obamify] gif: GPU colour quantization + background encoder");
+        Self {
+            pipeline,
+            bind_group,
+            src,
+            width,
+            height,
+            padded_bpr,
+            out,
+            out_bytes,
+            groups: words.div_ceil(64),
+        }
+    }
+
+    fn encode(
+        &self,
+        enc: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+        readback: &wgpu::Buffer,
+    ) {
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.src,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.padded_bpr),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups(self.groups, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&self.out, 0, readback, 0, self.out_bytes);
+    }
+}
+
+// ---------------------------------------------------------------- recorder
 
 pub struct GifRecorder {
     pub id: u32,
     pub status: GifStatus,
-    pub encoder: Option<gif::Encoder<Vec<u8>>>,
+    pub encoder: Option<gif::Encoder<Vec<u8>>>, // web build only; native uses the worker
     pub palette: Option<NeuQuant>,
-    pub frame_count: u32,
-    inflight: Option<InFlight>,
-    should_stop: bool,
+    pub frame_count: u32, // frames captured so far
+    written: u32,         // frames handed to the encoder
+    inflight: VecDeque<InFlight>,
+
+    /// How long a whole morph lasts, in seconds. One slider drives both the live preview speed
+    /// and the length of a saved gif.
+    pub morph_secs: f32,
+
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<EncoderWorker>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu: Option<GpuQuant>,
 }
 
 impl GifRecorder {
@@ -57,8 +301,13 @@ impl GifRecorder {
             encoder: None,
             palette: None,
             frame_count: 0,
-            inflight: None,
-            should_stop: false,
+            written: 0,
+            inflight: VecDeque::new(),
+            morph_secs: MORPH_DEFAULT_SECONDS,
+            #[cfg(not(target_arch = "wasm32"))]
+            worker: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu: None,
         }
     }
 
@@ -70,67 +319,108 @@ impl GifRecorder {
         self.status.not_recording()
     }
 
-    fn poll_inflight(&mut self) -> Option<Vec<u8>> {
-        if let Some(inflight) = &self.inflight {
-            if inflight.ready.load(std::sync::atomic::Ordering::Acquire) {
-                let slice = inflight.buffer.slice(..);
-                let mapped = slice.get_mapped_range();
-                // Remove row padding
-                let width = GIF_RESOLUTION;
-                let height = GIF_RESOLUTION;
-                let bpp = 4u32; // RGBA8
-                let unpadded_bytes_per_row = width * bpp;
-                let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256
-                let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-
-                let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-                for y in 0..height as usize {
-                    let start = y * padded_bytes_per_row as usize;
-                    let end = start + unpadded_bytes_per_row as usize;
-                    rgba.extend_from_slice(&mapped[start..end]);
-                }
-                drop(mapped);
-                inflight.buffer.unmap();
-                self.inflight = None;
-                Some(rgba)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    pub fn target_frames(&self) -> u32 {
+        ((self.morph_secs * 100.0 / frame_delay_cs() as f32).round() as u32).max(1)
     }
 
-    pub fn try_write_frame(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
-        if let Some(rgba) = self.poll_inflight() {
-            if let Some(encoder) = &mut self.encoder {
-                let nq = self.palette.as_ref().unwrap();
-                let pixels: Vec<u8> = rgba
-                    .chunks_exact(4)
-                    .map(|pix| nq.index_of(pix) as u8)
-                    .collect();
-                let mut frame = gif::Frame::from_indexed_pixels(
-                    GIF_RESOLUTION as u16,
-                    GIF_RESOLUTION as u16,
-                    pixels,
-                    None,
-                );
-                let frame_size = encoder.get_ref().len() + frame.buffer.len() + 32; // idk if this is exact but its a conservative estimate
-                if frame_size > GIF_MAX_SIZE {
-                    self.should_stop = true;
-                    return Ok(true);
-                }
+    /// Physics steps to run after capturing the current frame. The whole morph (`MORPH_STEPS`)
+    /// is spread evenly over the gif, so a shorter gif is a faster morph, and the last frame
+    /// always shows the finished picture.
+    pub fn steps_after_capture(&self) -> u32 {
+        let last = (self.target_frames() as u64).saturating_sub(1).max(1);
+        let at = |frame: u64| frame.min(last) * MORPH_STEPS as u64 / last;
+        let f = self.frame_count as u64;
+        (at(f + 1) - at(f)) as u32
+    }
 
-                frame.delay = ((100.0 / GIF_FRAMERATE as f32) / GIF_SPEED) as u16; // delay in 1/100 sec
-                encoder.write_frame(&frame)?;
+    /// (frames written, frames wanted) for the progress text
+    pub fn progress(&self) -> (u32, u32) {
+        (self.written, self.target_frames())
+    }
 
-                Ok(true)
-            } else {
-                // shouldn't happen
-                Err("No encoder".into())
+    pub fn wants_capture(&self) -> bool {
+        self.is_recording()
+            && self.frame_count < self.target_frames()
+            && self.inflight.len() < MAX_INFLIGHT
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.inflight.is_empty() && self.frame_count >= self.target_frames()
+    }
+
+    /// Hand finished GPU readbacks to the encoder. Call once per UI frame.
+    pub fn pump(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        while let Some(front) = self.inflight.front() {
+            if !front.ready.load(Ordering::Acquire) {
+                break;
             }
+            let inflight = self.inflight.pop_front().unwrap();
+            let indices = self.read_indices(&inflight);
+            self.submit_frame(indices)?;
+        }
+        Ok(())
+    }
+
+    fn read_indices(&self, inflight: &InFlight) -> Vec<u8> {
+        let w = GIF_RESOLUTION as usize;
+        let h = GIF_RESOLUTION as usize;
+        let mapped = inflight.buffer.slice(..).get_mapped_range();
+        let out = if inflight.indexed {
+            mapped[..w * h].to_vec()
         } else {
-            Ok(false)
+            // padded RGBA -> palette indices on the CPU (web build)
+            let nq = self.palette.as_ref().unwrap();
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+            let padded = (w * 4).div_ceil(align) * align;
+            let mut v = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let row = &mapped[y * padded..y * padded + w * 4];
+                v.extend(row.chunks_exact(4).map(|p| nq.index_of(p) as u8));
+            }
+            v
+        };
+        drop(mapped);
+        inflight.buffer.unmap();
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_frame(&mut self, indices: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+        let tx = self.worker.as_ref().ok_or("No encoder")?.tx.clone();
+        if tx.send(indices).is_err() {
+            return Err(self.take_worker_error().into());
+        }
+        self.written += 1;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn submit_frame(&mut self, indices: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+        let encoder = self.encoder.as_mut().ok_or("No encoder")?;
+        let mut frame = gif::Frame::from_indexed_pixels(
+            GIF_RESOLUTION as u16,
+            GIF_RESOLUTION as u16,
+            indices,
+            None,
+        );
+        frame.delay = frame_delay_cs();
+        encoder.write_frame(&frame)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_worker_error(&mut self) -> String {
+        match self.worker.take() {
+            Some(w) => {
+                drop(w.tx);
+                match w.handle.join() {
+                    Ok(Err(e)) => e,
+                    Ok(Ok(_)) => "encoder stopped early".to_string(),
+                    Err(_) => "encoder thread panicked".to_string(),
+                }
+            }
+            None => "encoder missing".to_string(),
         }
     }
 
@@ -152,19 +442,52 @@ impl GifRecorder {
             GIF_RESOLUTION as u16,
             &gif_palette.color_map_rgb(),
         )?;
-        self.palette = Some(gif_palette);
         encoder.set_repeat(gif::Repeat::Infinite)?;
-        self.encoder = Some(encoder);
+        self.palette = Some(gif_palette);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.worker = Some(spawn_worker(encoder));
+            self.encoder = None;
+            self.gpu = None; // rebuilt with the new palette on first frame
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.encoder = Some(encoder);
+        }
+
         self.frame_count = 0;
+        self.written = 0;
+        self.inflight.clear();
         self.status = GifStatus::Recording;
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_encoder(&mut self) -> Result<Vec<u8>, String> {
+        match self.worker.take() {
+            Some(w) => {
+                drop(w.tx); // lets the thread drain its queue and finish
+                match w.handle.join() {
+                    Ok(r) => r,
+                    Err(_) => Err("encoder thread panicked".to_string()),
+                }
+            }
+            None => Err("No encoder".to_string()),
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn finish_encoder(&mut self) -> Result<Vec<u8>, String> {
+        match self.encoder.take() {
+            Some(e) => e.into_inner().map_err(|e| e.to_string()),
+            None => Err("No encoder".to_string()),
+        }
+    }
+
     pub fn finish(&mut self, name: String) -> bool {
-        match (
-            self.status.clone(),
-            self.encoder.take().unwrap().into_inner(),
-        ) {
+        let data = self.finish_encoder();
+        match (self.status.clone(), data) {
             (GifStatus::Recording, Ok(data)) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
@@ -194,7 +517,7 @@ impl GifRecorder {
                             .await
                         {
                             handle.write(&data).await.ok();
-                            // SAFETY: We ensure the app outlives the async task (eframe app is long-lived).
+                            // SAFETY: the eframe app is long-lived.
                             unsafe {
                                 *status_ptr = GifStatus::Complete;
                             }
@@ -203,14 +526,11 @@ impl GifRecorder {
                 }
             }
             (a, b) => {
-                self.status = GifStatus::Error(format!("Something weird happened: {:?}", (a, b)));
+                self.status =
+                    GifStatus::Error(format!("Something weird happened: {:?} / {:?}", a, b.err()));
             }
         }
         true
-    }
-
-    pub fn no_inflight(&self) -> bool {
-        self.inflight.is_none()
     }
 
     pub fn stop(&mut self) {
@@ -218,18 +538,14 @@ impl GifRecorder {
         self.encoder = None;
         self.palette = None;
         self.frame_count = 0;
-        self.inflight = None;
-        self.id += 1;
-    }
-
-    pub fn should_stop(&self) -> bool {
-        if self.frame_count < GIF_MIN_FRAMES {
-            false
-        } else if self.frame_count >= GIF_MAX_FRAMES {
-            true
-        } else {
-            self.should_stop
+        self.written = 0;
+        self.inflight.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.worker = None;
+            self.gpu = None;
         }
+        self.id += 1;
     }
 
     pub(crate) fn get_name(&self, name: String, reverse: bool) -> String {
@@ -241,33 +557,77 @@ impl GifRecorder {
     }
 }
 
+// ---------------------------------------------------------------- capture
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ObamifyApp {
+    /// Queue a capture of the current colour texture (GPU-quantized).
+    pub fn get_color_image_data(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (width, height) = self.size;
+        if self.gif_recorder.gpu.is_none() {
+            let pal = self
+                .gif_recorder
+                .palette
+                .as_ref()
+                .ok_or("No palette")?
+                .color_map_rgb();
+            self.gif_recorder.gpu = Some(GpuQuant::new(device, queue, width, height, &pal));
+        }
+        let gpu = self.gif_recorder.gpu.as_ref().unwrap();
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gif readback"),
+            size: gpu.out_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gif capture"),
+        });
+        gpu.encode(&mut encoder, &self.color_tex, &readback);
+        queue.submit(Some(encoder.finish()));
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_in_cb = Arc::clone(&ready);
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    ready_in_cb.store(true, Ordering::Release);
+                }
+            });
+        self.gif_recorder.inflight.push_back(InFlight {
+            buffer: readback,
+            ready,
+            indexed: true,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 impl ObamifyApp {
     pub fn get_color_image_data(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let width = self.size.0;
-        let height = self.size.1;
-        let bpp = 4u32; // RGBA8
-        let unpadded_bytes_per_row = width * bpp;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256
-        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
-        let buffer_size = padded_bytes_per_row as u64 * height as u64;
-
-        // Staging buffer to receive the texture
+        let (width, height) = self.size;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (width * 4).div_ceil(align) * align;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("color readback"),
-            size: buffer_size,
+            size: padded as u64 * height as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-
-        // Encode copy
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("copy color_tex -> buffer"),
         });
-
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.color_tex,
@@ -279,7 +639,7 @@ impl ObamifyApp {
                 buffer: &readback,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(padded_bytes_per_row),
+                    bytes_per_row: Some(padded),
                     rows_per_image: Some(height),
                 },
             },
@@ -289,49 +649,22 @@ impl ObamifyApp {
                 depth_or_array_layers: 1,
             },
         );
-
         queue.submit(Some(encoder.finish()));
 
         let ready = Arc::new(AtomicBool::new(false));
-        let slice = readback.slice(..);
         let ready_in_cb = Arc::clone(&ready);
-
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            if res.is_ok() {
-                ready_in_cb.store(true, std::sync::atomic::Ordering::Release);
-            }
-        });
-
-        self.gif_recorder.inflight = Some(InFlight {
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                if res.is_ok() {
+                    ready_in_cb.store(true, Ordering::Release);
+                }
+            });
+        self.gif_recorder.inflight.push_back(InFlight {
             buffer: readback,
             ready,
+            indexed: false,
         });
-
         Ok(())
-
-        // let slice = readback.slice(..);
-        // let (tx, rx) = futures_intrusive::channel::shared::oneshot_channel();
-
-        // slice.map_async(wgpu::MapMode::Read, move |res| {
-        //     // res: Result<(), wgpu::BufferAsyncError>
-        //     let _ = tx.send(res);
-        // });
-
-        // // Ensure the callback runs
-        // device.poll(wgpu::PollType::Wait)?;
-
-        // // Wait for the result and propagate any map error
-        // pollster::block_on(rx.receive()).expect("map_async sender dropped")?;
-        // let mapped = slice.get_mapped_range();
-        // // Remove row padding
-        // let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        // for y in 0..height as usize {
-        //     let start = y * padded_bytes_per_row as usize;
-        //     let end = start + unpadded_bytes_per_row as usize;
-        //     rgba.extend_from_slice(&mapped[start..end]);
-        // }
-        // drop(mapped);
-        // readback.unmap();
-        // Ok(rgba)
     }
 }

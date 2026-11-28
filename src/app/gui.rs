@@ -9,7 +9,6 @@ use crate::app::calculate::ProgressMsg;
 use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
-use crate::app::gif_recorder::GIF_FRAMERATE;
 use crate::app::gif_recorder::GIF_RESOLUTION;
 use crate::app::gif_recorder::GifStatus;
 use crate::app::preset::Preset;
@@ -206,51 +205,54 @@ impl App for ObamifyApp {
             self.run_gpu(rs);
 
             if self.gui.animate {
+                // true when `render_seeds` (blended between two physics steps) is what we draw
+                let mut interpolated = false;
                 if self.gif_recorder.is_recording() {
-                    if self.gif_recorder.no_inflight() {
-                        if let Err(e) = self.get_color_image_data(device, &rs.queue) {
-                            self.gif_recorder.status = GifStatus::Error(e.to_string());
+                    // 1. hand finished GPU readbacks to the encoder
+                    if let Err(e) = self.gif_recorder.pump() {
+                        self.gif_recorder.status = GifStatus::Error(e.to_string());
+                        self.gui.animate = false;
+                    } else if self.gif_recorder.is_done() {
+                        // 2. all frames written -> save
+                        if !self
+                            .gif_recorder
+                            .finish(self.gif_recorder.get_name(self.sim.name(), self.reverse))
+                        {
+                            // save dialog cancelled
+                            self.stop_recording_gif(device, &rs.queue);
                         }
-                    }
-                    match self.gif_recorder.try_write_frame() {
-                        Err(e) => {
-                            self.gif_recorder.status = GifStatus::Error(e.to_string());
-                            self.gui.animate = false;
-                        }
-                        Ok(true) => {
-                            for _ in 0..(60 / GIF_FRAMERATE) {
-                                self.sim.update(&mut self.seeds, self.size.0);
-                            }
-
-                            self.gif_recorder.frame_count += 1;
-
-                            if self.gif_recorder.should_stop() {
-                                // finish recording
-                                if !self.gif_recorder.finish(
-                                    self.gif_recorder.get_name(self.sim.name(), self.reverse),
-                                ) {
-                                    // cancelled
-                                    self.stop_recording_gif(device, &rs.queue);
+                        self.gui.animate = false;
+                    } else if self.gif_recorder.wants_capture() {
+                        // 3. capture the frame just rendered, then advance the sim
+                        match self.get_color_image_data(device, &rs.queue) {
+                            Ok(()) => {
+                                // the whole morph is spread evenly over the gif's frames
+                                let steps = self.gif_recorder.steps_after_capture();
+                                self.gif_recorder.frame_count += 1;
+                                for _ in 0..steps {
+                                    self.sim.update(&mut self.seeds, self.size.0);
                                 }
-
+                            }
+                            Err(e) => {
+                                self.gif_recorder.status = GifStatus::Error(e.to_string());
                                 self.gui.animate = false;
-                            } else {
-                                // queue next frame
-                                if let Err(e) = self.get_color_image_data(device, &rs.queue) {
-                                    self.gif_recorder.status = GifStatus::Error(e.to_string());
-                                }
                             }
                         }
-
-                        Ok(false) => { /* not ready yet */ }
                     }
+                } else if matches!(self.gui.mode, GuiMode::Transform) {
+                    // live preview: paced by real time so "morph length" sets the speed
+                    let dt = ctx.input(|i| i.unstable_dt);
+                    interpolated = self.advance_morph(dt);
                 } else {
                     self.sim.update(&mut self.seeds, self.size.0);
                 }
-                rs.queue
-                    .write_buffer(&self.seed_buf, 0, bytemuck::cast_slice(&self.seeds));
-                // Update seed texture for WebGL compatibility
-                self.update_seed_texture_data(&rs.queue, &self.seeds);
+                // Positions reach the shaders through the seed texture (also what WebGL needs)
+                let shown: &[crate::app::SeedPos] = if interpolated {
+                    &self.render_seeds
+                } else {
+                    &self.seeds
+                };
+                self.update_seed_texture_data(&rs.queue, shown);
             }
         }
 
@@ -341,6 +343,21 @@ impl App for ObamifyApp {
                             });
                             ui.separator();
 
+                            let morph_slider = ui.add(
+                                egui::Slider::new(&mut self.gif_recorder.morph_secs, 1.0..=60.0)
+                                    .logarithmic(true)
+                                    .text("morph length")
+                                    .suffix(" s"),
+                            );
+                            // Changing the length replays the morph at the new speed, so the
+                            // effect is visible in the app right away (not just in saved gifs).
+                            // While dragging it keeps playing live; it restarts on release.
+                            if morph_slider.drag_stopped()
+                                || (morph_slider.changed() && !morph_slider.dragged())
+                            {
+                                self.gui.animate = true;
+                                self.sim.prepare_play(&mut self.seeds, self.reverse);
+                            }
                             if ui
                                 .button(if self.reverse {
                                     "save reverse gif"
@@ -691,7 +708,7 @@ impl App for ObamifyApp {
                                                     [slider_w, 20.0],
                                                     egui::Slider::new(
                                                         &mut settings.sidelen,
-                                                        64..=256,
+                                                        64..=1024,
                                                     )
                                                     .text("resolution"),
                                                 );
@@ -920,7 +937,8 @@ impl App for ObamifyApp {
                 |ui| {
                     match self.gif_recorder.status.clone() {
                         GifStatus::Recording => {
-                            ui.label("recording gif...");
+                            let (done, total) = self.gif_recorder.progress();
+                            ui.label(format!("recording gif... {done}/{total} frames"));
                             if ui.button("cancel").clicked() {
                                 self.stop_recording_gif(device, &rs.queue);
                                 self.gui.animate = false;
