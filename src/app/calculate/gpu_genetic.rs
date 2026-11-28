@@ -101,6 +101,16 @@ pub fn run<S: ProgressSink>(
     }))?;
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+    let info = adapter.get_info();
+    let kind = if info.device_type == wgpu::DeviceType::Cpu {
+        " (software renderer, will be slow!)"
+    } else {
+        ""
+    };
+    super::set_mode(format!(
+        "GPU: {} ({:?}){} · genetic",
+        info.name, info.backend, kind
+    ));
 
     let pack = |c: &(u8, u8, u8)| c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16;
     let src_p: Vec<u32> = source.iter().map(pack).collect();
@@ -115,10 +125,26 @@ pub fn run<S: ProgressSink>(
             usage: wgpu::BufferUsages::STORAGE | extra,
         })
     };
-    let asg_buf = storage("asg", bytemuck::cast_slice(&asg0), wgpu::BufferUsages::COPY_SRC);
-    let tgt_buf = storage("tgt", bytemuck::cast_slice(&tgt_p), wgpu::BufferUsages::empty());
-    let src_buf = storage("src", bytemuck::cast_slice(&src_p), wgpu::BufferUsages::empty());
-    let wts_buf = storage("wts", bytemuck::cast_slice(&wts), wgpu::BufferUsages::empty());
+    let asg_buf = storage(
+        "asg",
+        bytemuck::cast_slice(&asg0),
+        wgpu::BufferUsages::COPY_SRC,
+    );
+    let tgt_buf = storage(
+        "tgt",
+        bytemuck::cast_slice(&tgt_p),
+        wgpu::BufferUsages::empty(),
+    );
+    let src_buf = storage(
+        "src",
+        bytemuck::cast_slice(&src_p),
+        wgpu::BufferUsages::empty(),
+    );
+    let wts_buf = storage(
+        "wts",
+        bytemuck::cast_slice(&wts),
+        wgpu::BufferUsages::empty(),
+    );
     let cnt_buf = storage(
         "cnt",
         &[0u8; 4],
@@ -143,16 +169,17 @@ pub fn run<S: ProgressSink>(
         mapped_at_creation: false,
     });
 
-    let entry = |binding: u32, ty: wgpu::BufferBindingType, dynamic: bool| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: dynamic,
-            min_binding_size: None,
-        },
-        count: None,
-    };
+    let entry =
+        |binding: u32, ty: wgpu::BufferBindingType, dynamic: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: dynamic,
+                min_binding_size: None,
+            },
+            count: None,
+        };
     let ro = wgpu::BufferBindingType::Storage { read_only: true };
     let rw = wgpu::BufferBindingType::Storage { read_only: false };
     let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -178,11 +205,26 @@ pub fn run<S: ProgressSink>(
                     size: wgpu::BufferSize::new(32),
                 }),
             },
-            wgpu::BindGroupEntry { binding: 1, resource: asg_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 2, resource: tgt_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 3, resource: src_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 4, resource: wts_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: cnt_buf.as_entire_binding() },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: asg_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: tgt_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: src_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wts_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: cnt_buf.as_entire_binding(),
+            },
         ],
     });
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -222,8 +264,16 @@ pub fn run<S: ProgressSink>(
                     break;
                 }
             }
-            let ox = if dx != 0 { rng.range(0, 2 * dx.abs() - 1) } else { 0 };
-            let oy = if dy != 0 { rng.range(0, 2 * dy.abs() - 1) } else { 0 };
+            let ox = if dx != 0 {
+                rng.range(0, 2 * dx.abs() - 1)
+            } else {
+                0
+            };
+            let oy = if dy != 0 {
+                rng.range(0, 2 * dy.abs() - 1)
+            } else {
+                0
+            };
             let words: [i32; 8] = [dx, dy, ox, oy, side, prox_bits, 0, 0];
             bytes[p * STRIDE..p * STRIDE + 32].copy_from_slice(bytemuck::cast_slice(&words));
         }
@@ -247,7 +297,10 @@ pub fn run<S: ProgressSink>(
 
         let assignments: Vec<usize> = {
             let view = read_asg.slice(..).get_mapped_range();
-            bytemuck::cast_slice::<u8, u32>(&view).iter().map(|&v| v as usize).collect()
+            bytemuck::cast_slice::<u8, u32>(&view)
+                .iter()
+                .map(|&v| v as usize)
+                .collect()
         };
         let swaps_made = {
             let view = read_cnt.slice(..).get_mapped_range();

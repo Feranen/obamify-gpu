@@ -27,6 +27,22 @@ use egui::ahash::AHasher;
 use pathfinding::prelude::Weights;
 use serde::{Deserialize, Serialize};
 
+use std::sync::Mutex;
+
+static COMPUTE_MODE: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_mode(s: impl Into<String>) {
+    let s = s.into();
+    _debug_print(format!("[obamify] {s}"));
+    if let Ok(mut g) = COMPUTE_MODE.lock() {
+        *g = s;
+    }
+}
+
+pub fn get_mode() -> String {
+    COMPUTE_MODE.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
 #[inline(always)]
 fn heuristic(
     apos: (u16, u16),
@@ -131,38 +147,6 @@ pub fn process_optimal<S: ProgressSink>(
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        match gpu_genetic::run(
-            &source_pixels,
-            &target_pixels,
-            &weights,
-            &settings,
-            tx,
-            &cancel,
-        ) {
-            Ok(gpu_genetic::GpuResult::Cancelled) => {
-                tx.send(ProgressMsg::Cancelled);
-                return Ok(());
-            }
-            Ok(gpu_genetic::GpuResult::Done(assignments)) => {
-                tx.send(ProgressMsg::Done(Preset {
-                    inner: UnprocessedPreset {
-                        name: unprocessed.name,
-                        width: settings.sidelen,
-                        height: settings.sidelen,
-                        source_img: source_pixels
-                            .iter()
-                            .flat_map(|(r, g, b)| [*r, *g, *b])
-                            .collect(),
-                    },
-                    assignments,
-                }));
-                return Ok(());
-            }
-            Err(e) => println!("GPU path failed ({e}), falling back to CPU"),
-        }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
         match gpu_optimal::run(
             &source_pixels,
             &target_pixels,
@@ -190,9 +174,10 @@ pub fn process_optimal<S: ProgressSink>(
                 }));
                 return Ok(());
             }
-            Err(e) => println!("GPU optimal failed ({e}), falling back to CPU"),
+            Err(e) => set_mode(format!("CPU fallback (GPU failed: {e})")),
         }
     }
+
     let weights = ImgDiffWeights {
         source: source_pixels.clone(),
         target: target_pixels,
@@ -431,6 +416,38 @@ pub fn process_genetic<S: ProgressSink>(
     .unwrap();
     // let start_time = std::time::Instant::now();
     let (source_pixels, target_pixels, weights) = util::get_images(source_img, &settings)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match gpu_genetic::run(
+            &source_pixels,
+            &target_pixels,
+            &weights,
+            &settings,
+            tx,
+            &cancel,
+        ) {
+            Ok(gpu_genetic::GpuResult::Cancelled) => {
+                tx.send(ProgressMsg::Cancelled);
+                return Ok(());
+            }
+            Ok(gpu_genetic::GpuResult::Done(assignments)) => {
+                tx.send(ProgressMsg::Done(Preset {
+                    inner: UnprocessedPreset {
+                        name: unprocessed.name,
+                        width: settings.sidelen,
+                        height: settings.sidelen,
+                        source_img: source_pixels
+                            .iter()
+                            .flat_map(|(r, g, b)| [*r, *g, *b])
+                            .collect(),
+                    },
+                    assignments,
+                }));
+                return Ok(());
+            }
+            Err(e) => set_mode(format!("CPU fallback (GPU failed: {e})")),
+        }
+    }
 
     let mut pixels = source_pixels
         .iter()
@@ -555,6 +572,7 @@ pub fn process<S: ProgressSink>(
     tx: &mut S,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    set_mode("");
     match settings.algorithm {
         Algorithm::Optimal => process_optimal(unprocessed, settings, tx, cancel),
         Algorithm::Genetic => process_genetic(unprocessed, settings, tx, cancel),

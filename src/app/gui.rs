@@ -885,6 +885,10 @@ impl App for ObamifyApp {
                         } else {
                             ui.label(processing_label_message);
                         }
+                        let mode = crate::app::calculate::get_mode();
+                        if !mode.is_empty() {
+                            ui.label(mode);
+                        }
                         ui.add(egui::ProgressBar::new(self.gui.last_progress).show_percentage());
 
                         ui.horizontal(|ui| {

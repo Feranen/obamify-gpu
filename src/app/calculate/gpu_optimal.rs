@@ -191,6 +191,16 @@ pub fn run<S: ProgressSink>(
         required_limits: adapter.limits(), // we use >8 storage buffers
         ..Default::default()
     }))?;
+    let info = adapter.get_info();
+    let kind = if info.device_type == wgpu::DeviceType::Cpu {
+        " (software renderer, will be slow!)"
+    } else {
+        ""
+    };
+    super::set_mode(format!(
+        "GPU: {} ({:?}){} · optimal",
+        info.name, info.backend, kind
+    ));
 
     let pack = |c: &(u8, u8, u8)| c.0 as u32 | (c.1 as u32) << 8 | (c.2 as u32) << 16;
     let src_p: Vec<u32> = source.iter().map(pack).collect();
