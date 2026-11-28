@@ -1,4 +1,4 @@
-(I made Claude do all work, because I can)
+(I made Claude do all work for this fork, because I can)
  
 # obamify
 revolutionary new technology that turns any image into obama
@@ -14,11 +14,7 @@ revolutionary new technology that turns any image into obama
 | proximity importance  | How much the algorithm changes the original image to make it look like the target image. Increase this if you want a more subtle transformation. |
 | algorithm             | The algorithm used to calculate the assignment of each pixel. Optimal will find the mathematically optimal solution, but is extremely slow for high resolutions. |
 
-# Installations
 
-Install the latest version in [releases](https://github.com/Spu7Nix/obamify/releases). Unzip and run the .exe file inside!
-**Note for macOS users:**
-Run 'xattr -C <path/to/app.app>' in your terminal to remove the damaged app warning. 
 ### Building from source
 
 1. Install [Rust](https://www.rust-lang.org/tools/install)
@@ -29,10 +25,6 @@ Run 'xattr -C <path/to/app.app>' in your terminal to remove the damaged app warn
 2. Install the required target with `rustup target add wasm32-unknown-unknown`
 3. Install Trunk with `cargo install --locked trunk`
 4. Run `trunk serve --release --open`
-
-# Contributing
-
-Please open an issue or a pull request if you have any suggestions or find any bugs :)
 
 # How it works
 
