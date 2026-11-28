@@ -1,4 +1,4 @@
-use std::mem;
+use std::{collections::VecDeque, mem};
 
 use image::ImageBuffer;
 
@@ -113,15 +113,36 @@ pub const MORPH_SETTLE_STEPS: u32 = 240;
 /// Below this many cells, spawning threads costs more than it saves.
 const PARALLEL_MIN_CELLS: usize = 50_000;
 
-/// Live preview: the most physics steps we run in one UI frame...
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_STEPS_PER_FRAME: u32 = 64;
+/// Live preview (wasm has no clock, so it is limited by step count instead).
 #[cfg(target_arch = "wasm32")]
 const MAX_STEPS_PER_FRAME: u32 = 6;
-/// ...and (native only) the most time we spend on them. If the machine can't keep up the
-/// morph slows down a little instead of freezing the UI.
+/// Native sim time per UI frame: spends more when the lookahead buffer is low, less when full.
 #[cfg(not(target_arch = "wasm32"))]
-const STEP_TIME_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
+const BUDGET_MAX: f32 = 0.030;
+#[cfg(not(target_arch = "wasm32"))]
+const BUDGET_MIN: f32 = 0.006;
+/// Bake: simulate this many steps ahead (at most) before the preview starts playing...
+const BAKE_MAX_LEAD: usize = 45;
+/// ...for at most this many UI frames.
+const BAKE_MAX_FRAMES: u32 = 12;
+/// Memory for the lookahead snapshots; high resolutions get a shallower buffer.
+const SNAPSHOT_MEM: usize = 48 << 20;
+
+#[cfg(not(target_arch = "wasm32"))]
+type Clock = std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+type Clock = ();
+fn clock() -> Clock {
+    #[cfg(not(target_arch = "wasm32"))]
+    return std::time::Instant::now();
+}
+#[allow(unused_variables)]
+fn over_budget(c: &Clock, budget: f32, done: u32) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return c.elapsed().as_secs_f32() > budget;
+    #[cfg(target_arch = "wasm32")]
+    return done >= MAX_STEPS_PER_FRAME;
+}
 
 fn factor_curve(x: f32) -> f32 {
     (x * x * x).min(1000.0)
@@ -194,32 +215,6 @@ impl CellBody {
         self.accy += (dy * dist * factor) / sidelen;
     }
 
-    fn apply_neighbour_force(&mut self, pos: &SeedPos, other: &SeedPos, pixel_size: f32) -> f32 {
-        let dx = other.xy[0] - pos.xy[0];
-        let dy = other.xy[1] - pos.xy[1];
-        let dist = (dx * dx + dy * dy).sqrt();
-        let personal_space = pixel_size * PERSONAL_SPACE;
-
-        let weight = (1.0 / dist) * (personal_space - dist) / personal_space;
-
-        if dist > 0.0 && dist < personal_space {
-            self.accx -= dx * weight;
-            self.accy -= dy * weight;
-        } else if dist.abs() < f32::EPSILON {
-            // if they are exactly on top of each other, push in a random direction
-            let seed = (pos.xy[0].to_bits() as u64) ^ ((pos.xy[1].to_bits() as u64) << 32);
-            let mut rng = frand::Rand::with_seed(seed);
-
-            let r1 = rng.gen_range(0.0..1.0);
-            let r2 = rng.gen_range(0.0..1.0);
-
-            self.accx += (r1 - 0.5) * 0.1;
-            self.accy += (r2 - 0.5) * 0.1;
-        }
-
-        weight.max(0.0)
-    }
-
     fn apply_wall_force(&mut self, pos: &SeedPos, sidelen: f32, pixel_size: f32) {
         let personal_space = pixel_size * PERSONAL_SPACE * 0.5;
 
@@ -234,11 +229,6 @@ impl CellBody {
         } else if pos.xy[1] > sidelen - personal_space {
             self.accy -= (pos.xy[1] - (sidelen - personal_space)) / personal_space;
         }
-    }
-
-    fn apply_stroke_attraction(&mut self, i: SeedPos, other_cell: SeedPos, weight: f32) {
-        self.accx += (other_cell.xy[0] - i.xy[0]) * weight * 0.8;
-        self.accy += (other_cell.xy[1] - i.xy[1]) * weight * 0.8;
     }
 }
 
@@ -256,8 +246,27 @@ pub struct Sim {
     bucket: Vec<u32>,
     grid_start: Vec<u32>,
     grid_cursor: Vec<u32>,
-    grid_items: Vec<u32>,
+    items: Vec<Item>,
     acc_out: Vec<[f32; 2]>,
+
+    // Live-preview lookahead: snapshots of upcoming steps; frames[0] is what is on screen.
+    frames: VecDeque<Vec<SeedPos>>,
+    pool: Vec<Vec<SeedPos>>,
+    /// `steps` value the newest snapshot belongs to (detects the sim moving elsewhere)
+    head_steps: u32,
+    baking: bool,
+    bake_frames: u32,
+}
+
+/// Cell data packed in grid order so neighbour scans read contiguous memory.
+#[derive(Clone, Copy, Default)]
+struct Item {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    id: u32,
+    stroke: u32,
 }
 
 /// Everything the force pass reads. All shared, read-only -> safe to hand to many threads.
@@ -267,7 +276,7 @@ struct StepCtx<'a> {
     positions: &'a [SeedPos],
     /// `grid_start[b]..grid_start[b + 1]` is the slice of `grid_items` that lives in bucket `b`
     grid_start: &'a [u32],
-    grid_items: &'a [u32],
+    items: &'a [Item],
     grid_n: usize,
     pixel_size: f32,
     sidelen: f32,
@@ -288,39 +297,51 @@ impl StepCtx<'_> {
 
             let col = (pos_i.xy[0] / self.pixel_size) as usize;
             let row = (pos_i.xy[1] / self.pixel_size) as usize;
+            let ps = self.pixel_size * PERSONAL_SPACE;
+            let ps2 = ps * ps;
+            let inv_ps = 1.0 / ps;
+            let (px, py) = (pos_i.xy[0], pos_i.xy[1]);
             let mut avg_xvel = 0.0;
             let mut avg_yvel = 0.0;
             let mut count = 0.0;
-            for dy in 0..=2 {
-                for dx in 0..=2 {
-                    if col + dx == 0
-                        || row + dy == 0
-                        || col + dx >= self.grid_n
-                        || row + dy >= self.grid_n
-                    {
-                        continue;
-                    }
-                    let ncol = col + dx - 1;
-                    let nrow = row + dy - 1;
-                    let nindex = nrow * self.grid_n + ncol;
-                    let from = self.grid_start[nindex] as usize;
-                    let to = self.grid_start[nindex + 1] as usize;
-                    for &other in &self.grid_items[from..to] {
-                        let other = other as usize;
-                        if other == i {
+            let c0 = col.saturating_sub(1);
+            let c1 = (col + 1).min(self.grid_n - 1);
+            let r0 = row.saturating_sub(1);
+            let r1 = (row + 1).min(self.grid_n - 1);
+            if c0 <= c1 {
+                for r in r0..=r1 {
+                    // buckets c0..=c1 of one row are adjacent, so they form one slice
+                    let from = self.grid_start[r * self.grid_n + c0] as usize;
+                    let to = self.grid_start[r * self.grid_n + c1 + 1] as usize;
+                    for it in &self.items[from..to] {
+                        if it.id as usize == i {
                             continue;
                         }
-                        let other_pos = self.positions[other];
-                        let weight = me.apply_neighbour_force(&pos_i, &other_pos, self.pixel_size);
-
-                        if me.stroke_id == self.cells[other].stroke_id {
-                            // stronger attraction to same stroke
-                            me.apply_stroke_attraction(pos_i, other_pos, weight);
+                        let dx = it.x - px;
+                        let dy = it.y - py;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 >= ps2 {
+                            continue; // zero weight: no force, no alignment
                         }
-
-                        avg_xvel += self.cells[other].velx * weight;
-                        avg_yvel += self.cells[other].vely * weight;
-                        count += weight;
+                        if d2 > 0.0 {
+                            let dist = d2.sqrt();
+                            let weight = (ps - dist) * inv_ps / dist;
+                            me.accx -= dx * weight;
+                            me.accy -= dy * weight;
+                            if me.stroke_id == it.stroke {
+                                me.accx += dx * weight * 0.8;
+                                me.accy += dy * weight * 0.8;
+                            }
+                            avg_xvel += it.vx * weight;
+                            avg_yvel += it.vy * weight;
+                            count += weight;
+                        } else {
+                            // exactly on top of each other: push in a pseudo-random direction
+                            let seed = (px.to_bits() as u64) ^ ((py.to_bits() as u64) << 32);
+                            let mut rng = frand::Rand::with_seed(seed);
+                            me.accx += (rng.gen_range(0.0..1.0) - 0.5) * 0.1;
+                            me.accy += (rng.gen_range(0.0..1.0) - 0.5) * 0.1;
+                        }
                     }
                 }
             }
@@ -367,9 +388,21 @@ impl Sim {
             bucket: Vec::new(),
             grid_start: Vec::new(),
             grid_cursor: Vec::new(),
-            grid_items: Vec::new(),
+            items: Vec::new(),
             acc_out: Vec::new(),
+            frames: VecDeque::new(),
+            pool: Vec::new(),
+            head_steps: u32::MAX,
+            baking: false,
+            bake_frames: 0,
         }
+    }
+
+    fn push_snapshot(&mut self, seeds: &[SeedPos]) {
+        let mut v = self.pool.pop().unwrap_or_default();
+        v.clear();
+        v.extend_from_slice(seeds);
+        self.frames.push_back(v);
     }
 
     pub fn name(&self) -> String {
@@ -418,11 +451,19 @@ impl Sim {
         }
         self.grid_cursor.clear();
         self.grid_cursor.extend_from_slice(&self.grid_start[..n]);
-        self.grid_items.resize(n, 0);
+        self.items.resize(n, Item::default());
         for i in 0..n {
             let b = self.bucket[i] as usize;
             let slot = self.grid_cursor[b] as usize;
-            self.grid_items[slot] = i as u32;
+            let c = &self.cells[i];
+            self.items[slot] = Item {
+                x: positions[i].xy[0],
+                y: positions[i].xy[1],
+                vx: c.velx,
+                vy: c.vely,
+                id: i as u32,
+                stroke: c.stroke_id,
+            };
             self.grid_cursor[b] += 1;
         }
 
@@ -441,7 +482,7 @@ impl Sim {
                 cells: &self.cells,
                 positions: &*positions,
                 grid_start: &self.grid_start,
-                grid_items: &self.grid_items,
+                items: &self.items,
                 grid_n,
                 pixel_size,
                 sidelen: sidelen as f32,
@@ -549,73 +590,94 @@ impl Sim {
 impl ObamifyApp {
     /// Advances the live preview by `dt` seconds of real time.
     ///
-    /// A whole morph is `MORPH_STEPS` physics steps and the "morph length" slider says how many
-    /// seconds those steps last, so the slider sets the speed. Steps are run at a fixed
-    /// rate and the picture is interpolated between the last two steps, so motion stays smooth
-    /// at any refresh rate and at any morph length (even when there is less than one step per
-    /// frame).
+    /// The sim runs *ahead* of what is shown and stores snapshots in a small buffer; playback
+    /// consumes them at `MORPH_STEPS / morph_secs` steps per second, interpolating between
+    /// two snapshots. A new morph is first "baked" for a few steps so playback starts with a
+    /// cushion. The sim's time budget adapts to how full the buffer is, so the morph keeps its
+    /// chosen length as long as the machine can sustain it. Nothing runs once the buffer is
+    /// full or the morph has finished.
     ///
     /// Returns true when `render_seeds` holds the positions to draw instead of `seeds`.
     pub(crate) fn advance_morph(&mut self, dt: f32) -> bool {
         let n = self.seeds.len();
-        if self.prev_seeds.len() != n || self.render_seeds.len() != n {
-            self.prev_seeds = self.seeds.clone();
+        if self.render_seeds.len() != n {
             self.render_seeds = self.seeds.clone();
-            self.morph_accum = 0.0;
         }
-        if self.sim.steps == 0 {
-            // fresh start: nothing to blend with yet
-            self.prev_seeds.copy_from_slice(&self.seeds);
-        }
-
         let end = MORPH_STEPS + MORPH_SETTLE_STEPS;
-        if self.sim.steps >= end {
+        let cap = (SNAPSHOT_MEM / (n.max(1) * 8)).clamp(2, 90);
+        let sim = &mut self.sim;
+
+        // (Re)start the lookahead whenever the sim was stepped somewhere else or restarted.
+        if sim.head_steps != sim.steps || sim.frames.front().map_or(true, |f| f.len() != n) {
+            while let Some(f) = sim.frames.pop_front() {
+                sim.pool.push(f);
+            }
+            sim.push_snapshot(&self.seeds);
+            sim.head_steps = sim.steps;
+            sim.baking = sim.steps == 0;
+            sim.bake_frames = 0;
             self.morph_accum = 0.0;
-            return false;
         }
 
-        let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
-        let steps_per_sec = MORPH_STEPS as f64 / secs;
-        self.morph_accum += (dt as f64).clamp(0.0, 0.1) * steps_per_sec;
-
-        let due = (self.morph_accum.floor() as u32)
-            .min(MAX_STEPS_PER_FRAME)
-            .min(end - self.sim.steps);
-
-        #[cfg(not(target_arch = "wasm32"))]
-        let started = std::time::Instant::now();
-        let mut done = 0u32;
-        while done < due {
-            self.prev_seeds.copy_from_slice(&self.seeds);
-            self.sim.update(&mut self.seeds, self.size.0);
-            done += 1;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if started.elapsed() > STEP_TIME_BUDGET {
-                    break;
-                }
+        // 1. playback
+        if !sim.baking {
+            let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
+            self.morph_accum += (dt as f64).clamp(0.0, 0.1) * (MORPH_STEPS as f64 / secs);
+            while self.morph_accum >= 1.0 && sim.frames.len() >= 2 {
+                let f = sim.frames.pop_front().unwrap();
+                sim.pool.push(f);
+                self.morph_accum -= 1.0;
+            }
+            if sim.frames.len() < 2 {
+                self.morph_accum = 0.0; // buffer ran dry: wait for the sim
             }
         }
-        // Keep only the fractional part. If we ran out of time budget the backlog is dropped
-        // (the morph runs a bit slower) instead of snowballing.
-        self.morph_accum = (self.morph_accum - done as f64).clamp(0.0, 0.999);
 
-        if self.sim.steps >= end {
+        // 2. simulate ahead
+        #[cfg(not(target_arch = "wasm32"))]
+        let budget = if sim.baking {
+            0.040
+        } else {
+            let health = sim.frames.len() as f32 / cap as f32;
+            BUDGET_MAX - (BUDGET_MAX - BUDGET_MIN) * health
+        };
+        #[cfg(target_arch = "wasm32")]
+        let budget = 0.0;
+        let c = clock();
+        let mut done = 0u32;
+        while sim.frames.len() < cap && sim.steps < end {
+            if done > 0 && over_budget(&c, budget, done) {
+                break;
+            }
+            sim.update(&mut self.seeds, self.size.0);
+            sim.push_snapshot(&self.seeds);
+            done += 1;
+        }
+        sim.head_steps = sim.steps;
+
+        if sim.baking {
+            sim.bake_frames += 1;
+            let lead = (cap / 2).clamp(1, BAKE_MAX_LEAD);
+            if sim.frames.len() > lead || sim.steps >= end || sim.bake_frames >= BAKE_MAX_FRAMES {
+                sim.baking = false;
+            }
+        }
+
+        // 3. picture
+        if sim.steps >= end && sim.frames.len() < 2 {
             self.morph_accum = 0.0;
-            return false;
+            return false; // finished: `seeds` is the final state
         }
-        let alpha = self.morph_accum as f32;
-        if alpha <= 0.0 {
-            return false;
-        }
-        for ((out, a), b) in self
-            .render_seeds
-            .iter_mut()
-            .zip(self.prev_seeds.iter())
-            .zip(self.seeds.iter())
-        {
-            out.xy[0] = a.xy[0] + (b.xy[0] - a.xy[0]) * alpha;
-            out.xy[1] = a.xy[1] + (b.xy[1] - a.xy[1]) * alpha;
+        let a = self.morph_accum as f32;
+        let f0 = &sim.frames[0];
+        match sim.frames.get(1) {
+            Some(f1) if a > 0.0 => {
+                for ((out, p), q) in self.render_seeds.iter_mut().zip(f0).zip(f1) {
+                    out.xy[0] = p.xy[0] + (q.xy[0] - p.xy[0]) * a;
+                    out.xy[1] = p.xy[1] + (q.xy[1] - p.xy[1]) * a;
+                }
+            }
+            _ => self.render_seeds.copy_from_slice(f0),
         }
         true
     }
