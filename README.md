@@ -1,4 +1,7 @@
-(I made Claude do all work for this fork, because I can)
+# Obamify, but work on GPU when it can.
+(Also you can choose custom image ration)
+
+(And I made Claude do all work for this fork, because I can)
  
 # obamify
 revolutionary new technology that turns any image into obama
