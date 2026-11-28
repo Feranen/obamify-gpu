@@ -53,11 +53,11 @@ var<workgroup> s_idx: array<u32, 256>;
 fn bid(@builtin(workgroup_id) wid: vec3<u32>,
        @builtin(local_invocation_index) li: u32) {
     let p = wid.y * 256u + wid.x;
-    let active = p < P.n && assigned[p] == 0u;
+    let is_live = p < P.n && assigned[p] == 0u;
     var b1 = -1e30;
     var b2 = -1e30;
     var bi = 0u;
-    if (active) {
+    if (is_live) {
         let tc = unpack(target_px[p]);
         let tx = f32(p % P.side);
         let ty = f32(p / P.side);
@@ -95,9 +95,11 @@ fn bid(@builtin(workgroup_id) wid: vec3<u32>,
         stride = stride >> 1u;
     }
     if (li == 0u && p < P.n) {
-        if (active) {
+        if (is_live) {
             let j = s_idx[0];
-            let np = price[j] + (s_b1[0] - s_b2[0]) + P.eps;
+            // raise by at least a few ulps of the price so f32 rounding can never stall the auction
+            let inc = max(s_b1[0] - s_b2[0] + P.eps, price[j] * 5e-7);
+            let np = price[j] + inc;
             bid_obj[p] = j + 1u;
             bid_val[p] = np;
             atomicMax(&obj_max[j], bitcast<u32>(np));
@@ -284,6 +286,7 @@ pub fn run<S: ProgressSink>(
         entries: &bg_entries,
     });
 
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: None,
         source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -307,6 +310,9 @@ pub fn run<S: ProgressSink>(
     let p_win = mkp("winner");
     let p_apply = mkp("apply_bids");
     let p_count = mkp("count_unassigned");
+    if let Some(e) = pollster::block_on(device.pop_error_scope()) {
+        return Err(format!("shader/pipeline error: {e}").into()); // -> CPU fallback
+    }
 
     let groups64 = (n as u32 + 63) / 64;
     let bid_y = (n as u32 + 255) / 256;
