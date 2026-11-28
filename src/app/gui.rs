@@ -11,7 +11,10 @@ use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
 use crate::app::calculate::util::fit_dims;
-use crate::app::gif_recorder::{ExportFormat, GifStatus, VideoQuality};
+use crate::app::gif_recorder::CAPTURES_PER_TICK;
+use crate::app::gif_recorder::GifStatus;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app::gif_recorder::{FileType, GIF_RESOLUTIONS, MAX_COMPRESSION, SizePreset};
 use crate::app::preset::Preset;
 use crate::app::preset::UnprocessedPreset;
 use eframe::App;
@@ -224,42 +227,55 @@ impl App for ObamifyApp {
                         }
                         self.gui.animate = false;
                     } else if self.gif_recorder.wants_capture() {
-                        // 3. capture the frame just rendered, then advance the sim
-                        match self.get_color_image_data(device, &rs.queue) {
-                            Ok(()) => {
-                                self.gif_recorder.frame_count += 1;
-                                // Position for the next frame, blended between two physics
-                                // steps exactly like the live preview does.
-                                let pos = self
-                                    .gif_recorder
-                                    .step_position(self.gif_recorder.frame_count);
-                                let base = pos.floor() as u32;
-                                let frac = (pos - base as f64) as f32;
-                                let n = self.seeds.len();
-                                if self.gif_recorder.prev_seeds.len() != n {
-                                    self.gif_recorder.prev_seeds = self.seeds.clone();
+                        // 3. capture the frame just rendered, then advance the sim. Up to
+                        // CAPTURES_PER_TICK frames per UI tick, so an export is not limited to
+                        // one frame per monitor refresh.
+                        let mut captured = 0;
+                        loop {
+                            match self.get_color_image_data(device, &rs.queue) {
+                                Ok(()) => {
+                                    self.gif_recorder.frame_count += 1;
+                                    captured += 1;
+                                    // Position for the next frame, blended between two physics
+                                    // steps exactly like the live preview does.
+                                    let pos = self
+                                        .gif_recorder
+                                        .step_position(self.gif_recorder.frame_count);
+                                    let base = pos.floor() as u32;
+                                    let frac = (pos - base as f64) as f32;
+                                    let n = self.seeds.len();
+                                    if self.gif_recorder.prev_seeds.len() != n {
+                                        self.gif_recorder.prev_seeds = self.seeds.clone();
+                                    }
+                                    // afterwards: prev_seeds = step `base`, seeds = step `base + 1`
+                                    while self.sim.steps <= base {
+                                        self.gif_recorder.prev_seeds.copy_from_slice(&self.seeds);
+                                        self.sim.update(&mut self.seeds, self.size);
+                                    }
+                                    if self.render_seeds.len() != n {
+                                        self.render_seeds = self.seeds.clone();
+                                    }
+                                    let prev = &self.gif_recorder.prev_seeds;
+                                    for ((out, p), q) in
+                                        self.render_seeds.iter_mut().zip(prev).zip(&self.seeds)
+                                    {
+                                        out.xy[0] = p.xy[0] + (q.xy[0] - p.xy[0]) * frac;
+                                        out.xy[1] = p.xy[1] + (q.xy[1] - p.xy[1]) * frac;
+                                    }
+                                    interpolated = true;
                                 }
-                                // afterwards: prev_seeds = step `base`, seeds = step `base + 1`
-                                while self.sim.steps <= base {
-                                    self.gif_recorder.prev_seeds.copy_from_slice(&self.seeds);
-                                    self.sim.update(&mut self.seeds, self.size);
+                                Err(e) => {
+                                    self.gif_recorder.status = GifStatus::Error(e.to_string());
+                                    self.gui.animate = false;
+                                    break;
                                 }
-                                if self.render_seeds.len() != n {
-                                    self.render_seeds = self.seeds.clone();
-                                }
-                                let prev = &self.gif_recorder.prev_seeds;
-                                for ((out, p), q) in
-                                    self.render_seeds.iter_mut().zip(prev).zip(&self.seeds)
-                                {
-                                    out.xy[0] = p.xy[0] + (q.xy[0] - p.xy[0]) * frac;
-                                    out.xy[1] = p.xy[1] + (q.xy[1] - p.xy[1]) * frac;
-                                }
-                                interpolated = true;
                             }
-                            Err(e) => {
-                                self.gif_recorder.status = GifStatus::Error(e.to_string());
-                                self.gui.animate = false;
+                            if captured >= CAPTURES_PER_TICK || !self.gif_recorder.wants_capture() {
+                                break;
                             }
+                            // render the positions just computed, so the next capture sees them
+                            self.update_seed_texture_data(&rs.queue, &self.render_seeds);
+                            self.run_gpu(rs);
                         }
                     }
                 } else if matches!(self.gui.mode, GuiMode::Transform) {
@@ -381,88 +397,59 @@ impl App for ObamifyApp {
                                 self.gui.animate = true;
                                 self.sim.prepare_play(&mut self.seeds, self.reverse);
                             }
+                            // native: everything goes through ffmpeg, configured in a pop-up
                             #[cfg(not(target_arch = "wasm32"))]
-                            ui.horizontal(|ui| {
-                                ui.label("export as");
-                                ui.selectable_value(
-                                    &mut self.gif_recorder.format,
-                                    ExportFormat::Gif,
-                                    "gif",
-                                );
-                                ui.selectable_value(
-                                    &mut self.gif_recorder.format,
-                                    ExportFormat::Video,
-                                    "video (mp4)",
-                                );
-                            });
-                            #[cfg(not(target_arch = "wasm32"))]
-                            if self.gif_recorder.format == ExportFormat::Video {
-                                egui::ComboBox::from_label("video quality")
-                                    .selected_text(self.gif_recorder.video_quality.label())
-                                    .show_ui(ui, |ui| {
-                                        for q in VideoQuality::ALL {
-                                            ui.selectable_value(
-                                                &mut self.gif_recorder.video_quality,
-                                                q,
-                                                q.label(),
-                                            );
-                                        }
-                                    });
-                            }
-                            ui.horizontal(|ui| {
-                                let mut sizes = vec![512u32, 720, 1024, 1536, DEFAULT_RESOLUTION];
-                                sizes.sort_unstable();
-                                sizes.dedup();
-                                egui::ComboBox::from_label("export size")
-                                    .selected_text(if self.gif_recorder.resolution == DEFAULT_RESOLUTION {
-                                        format!("{} px (same as app)", DEFAULT_RESOLUTION)
-                                    } else {
-                                        format!("{} px", self.gif_recorder.resolution)
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        for r in sizes {
-                                            ui.selectable_value(
-                                                &mut self.gif_recorder.resolution,
-                                                r,
-                                                if r == DEFAULT_RESOLUTION {
-                                                    format!("{r} px (same as app)")
-                                                } else {
-                                                    format!("{r} px")
-                                                },
-                                            );
-                                        }
-                                    });
-                            });
                             if ui
-                                .button(match (self.reverse, self.gif_recorder.format) {
-                                    (true, ExportFormat::Gif) => "save reverse gif",
-                                    (false, ExportFormat::Gif) => "save gif",
-                                    (true, ExportFormat::Video) => "save reverse video",
-                                    (false, ExportFormat::Video) => "save video",
+                                .button(if self.reverse {
+                                    "export reverse..."
+                                } else {
+                                    "export..."
                                 })
                                 .clicked()
                             {
-                                self.gif_recorder.status = GifStatus::Recording;
-                                self.gif_recorder.encoder = None;
-                                // the gif has the same shape as the image
-                                let gif_size = self.canvas_for_current_preset(self.gif_recorder.resolution);
-                                let export_name =
-                                    self.gif_recorder.get_name(self.sim.name(), self.reverse);
-                                if let Err(err) = self.gif_recorder.init_encoder(
-                                    self.colors.read().unwrap().as_ref(),
-                                    gif_size,
-                                    &export_name,
-                                ) {
-                                    if err.to_string() == "cancelled" {
-                                        self.gif_recorder.stop();
+                                self.gif_recorder.open_export_dialog();
+                            }
+                            // web: gif made in the browser
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                ui.add(
+                                    egui::Slider::new(&mut self.gif_recorder.gif_compression, 0.0..=1.0)
+                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                        .text("gif compression"),
+                                );
+                                egui::ComboBox::from_label("gif size")
+                                    .selected_text(format!("{} px", self.gif_recorder.resolution))
+                                    .show_ui(ui, |ui| {
+                                        for r in [512u32, DEFAULT_RESOLUTION] {
+                                            ui.selectable_value(
+                                                &mut self.gif_recorder.resolution,
+                                                r,
+                                                format!("{r} px"),
+                                            );
+                                        }
+                                    });
+                                if ui
+                                    .button(if self.reverse {
+                                        "save reverse gif"
                                     } else {
-                                        self.gif_recorder.status =
-                                            GifStatus::Error(err.to_string());
+                                        "save gif"
+                                    })
+                                    .clicked()
+                                {
+                                    self.gif_recorder.status = GifStatus::Recording;
+                                    // the gif has the same shape as the image
+                                    let gif_size = self
+                                        .canvas_for_current_preset(self.gif_recorder.resolution);
+                                    if let Err(err) = self.gif_recorder.init_encoder(
+                                        self.colors.read().unwrap().as_ref(),
+                                        gif_size,
+                                    ) {
+                                        self.gif_recorder.status = GifStatus::Error(err.to_string());
+                                    } else {
+                                        self.resize_textures(device, gif_size, false);
+                                        self.reset_sim(device, &rs.queue);
+                                        self.gui.animate = true;
                                     }
-                                } else {
-                                    self.resize_textures(device, gif_size, false);
-                                    self.reset_sim(device, &rs.queue);
-                                    self.gui.animate = true;
                                 }
                             }
 
@@ -1063,21 +1050,36 @@ impl App for ObamifyApp {
                     });
                 });
         } else if !self.gif_recorder.not_recording() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.gif_recorder.poll_finish();
+                if matches!(self.gif_recorder.status, GifStatus::Finishing) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
             Modal::new(format!("recording_progress_{}", self.gif_recorder.id).into()).show(
                 ctx,
                 |ui| {
                     match self.gif_recorder.status.clone() {
                         GifStatus::Recording => {
                             let (done, total) = self.gif_recorder.progress();
-                            let what = if self.gif_recorder.format == ExportFormat::Video {
-                                "video"
-                            } else {
-                                "gif"
-                            };
-                            ui.label(format!("recording {what}... {done}/{total} frames"));
+                            ui.label(format!("recording... {done}/{total} frames"));
+                            ui.add(
+                                egui::ProgressBar::new(done as f32 / total.max(1) as f32)
+                                    .show_percentage(),
+                            );
                             if ui.button("cancel").clicked() {
                                 self.stop_recording_gif(device, &rs.queue);
                                 self.gui.animate = false;
+                            }
+                        }
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        GifStatus::Finishing => {
+                            ui.label(self.gif_recorder.finishing_text());
+                            ui.spinner();
+                            if ui.button("cancel").clicked() {
+                                self.stop_recording_gif(device, &rs.queue);
                             }
                         }
 
@@ -1091,11 +1093,7 @@ impl App for ObamifyApp {
                         }
                         #[cfg(not(target_arch = "wasm32"))]
                         GifStatus::Complete(path) => {
-                            ui.label(if self.gif_recorder.format == ExportFormat::Video {
-                                "video saved!"
-                            } else {
-                                "gif saved!"
-                            });
+                            ui.label("saved!");
                             ui.horizontal(|ui| {
                                 if ui.button("open file").clicked() {
                                     opener::reveal(path).ok();
@@ -1114,6 +1112,168 @@ impl App for ObamifyApp {
                     }
                 },
             );
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gif_recorder.export_dialog_open && self.gif_recorder.not_recording() {
+            let ffmpeg_ok = self.gif_recorder.ffmpeg_ok();
+            let mut start = false;
+            let mut close = false;
+            let (out_w, out_h) =
+                self.canvas_for_current_preset(self.gif_recorder.export_resolution());
+            let summary = format!(
+                "{out_w}x{out_h} px, {} frames. {}",
+                self.gif_recorder.target_frames(),
+                self.gif_recorder.describe_export()
+            );
+            Modal::new("export_dialog".into()).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.heading(if self.reverse { "export reverse" } else { "export" });
+                ui.add_space(6.0);
+                if !ffmpeg_ok {
+                    ui.colored_label(
+                        egui::Color32::LIGHT_RED,
+                        "ffmpeg not found. Put it in a folder named FFmpeg next to the app \
+                         (or in the project folder), or install it on your PATH.",
+                    );
+                    ui.add_space(4.0);
+                }
+
+                egui::Grid::new("export_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("file type");
+                        egui::ComboBox::from_id_salt("export_file_type")
+                            .selected_text(self.gif_recorder.file_type.label())
+                            .show_ui(ui, |ui| {
+                                for t in FileType::ALL {
+                                    ui.selectable_value(
+                                        &mut self.gif_recorder.file_type,
+                                        t,
+                                        t.label(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("resolution");
+                        let is_gif = self.gif_recorder.file_type == FileType::Gif;
+                        let mut sizes: Vec<u32> = if is_gif {
+                            GIF_RESOLUTIONS.to_vec()
+                        } else {
+                            vec![512u32, 1024, DEFAULT_RESOLUTION]
+                        };
+                        sizes.sort_unstable();
+                        sizes.dedup();
+                        let size_label = |r: u32| {
+                            if r == DEFAULT_RESOLUTION && !is_gif {
+                                format!("{r} px (same as app)")
+                            } else {
+                                format!("{r} px")
+                            }
+                        };
+                        let res = if is_gif {
+                            &mut self.gif_recorder.gif_resolution
+                        } else {
+                            &mut self.gif_recorder.resolution
+                        };
+                        egui::ComboBox::from_id_salt("export_size")
+                            .selected_text(size_label(*res))
+                            .show_ui(ui, |ui| {
+                                for r in sizes {
+                                    ui.selectable_value(&mut *res, r, size_label(r));
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("file size");
+                        egui::ComboBox::from_id_salt("export_preset")
+                            .selected_text(
+                                SizePreset::from_compression(self.gif_recorder.compression)
+                                    .map_or("custom", |p| p.label()),
+                            )
+                            .show_ui(ui, |ui| {
+                                for p in SizePreset::ALL {
+                                    if ui
+                                        .selectable_label(
+                                            self.gif_recorder.compression == p.compression(),
+                                            p.label(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.gif_recorder.compression = p.compression();
+                                    }
+                                }
+                                // moving the slider below switches to this
+                                ui.selectable_label(
+                                    SizePreset::from_compression(self.gif_recorder.compression)
+                                        .is_none(),
+                                    "custom",
+                                );
+                            });
+                        ui.end_row();
+                    });
+
+                ui.add_space(4.0);
+                ui.collapsing("fine tune", |ui| {
+                    ui.add(
+                        egui::Slider::new(&mut self.gif_recorder.compression, 0..=MAX_COMPRESSION)
+                            .text("compression"),
+                    );
+                    ui.label(
+                        egui::RichText::new("left: better quality, bigger file    right: smaller file")
+                            .small(),
+                    );
+                });
+                ui.label(egui::RichText::new(&summary).small());
+                if self.gif_recorder.file_type == FileType::Gif {
+                    if self.gif_recorder.gif_resolution > 768 {
+                        ui.colored_label(
+                            egui::Color32::LIGHT_YELLOW,
+                            "gifs this big get huge (tens of MB). 512 px is a good start.",
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(
+                                "a gif is much bigger than a video of the same size; \
+                                 lower resolution makes the biggest difference.",
+                            )
+                            .small(),
+                        );
+                    }
+                    ui.checkbox(&mut self.gif_recorder.keep_mp4, "also keep the mp4");
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(ffmpeg_ok, egui::Button::new("export"))
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                    if ui.button("cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            if close {
+                self.gif_recorder.export_dialog_open = false;
+            }
+            if start {
+                self.gif_recorder.export_dialog_open = false;
+                let size = self.canvas_for_current_preset(self.gif_recorder.export_resolution());
+                let name = self.gif_recorder.get_name(self.sim.name(), self.reverse);
+                match self.gif_recorder.start_export(size, &name) {
+                    Ok(()) => {
+                        self.resize_textures(device, size, false);
+                        self.reset_sim(device, &rs.queue);
+                        self.gui.animate = true;
+                    }
+                    Err(e) if e.to_string() == "cancelled" => self.gif_recorder.stop(),
+                    Err(e) => self.gif_recorder.status = GifStatus::Error(e.to_string()),
+                }
+            }
         }
         if let Some(err) = &self.gui.error_message {
             let mut close = false;

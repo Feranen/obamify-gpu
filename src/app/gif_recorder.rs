@@ -6,71 +6,448 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+#[cfg(target_arch = "wasm32")]
 use color_quant::NeuQuant;
 
+#[cfg(target_arch = "wasm32")]
+use crate::app::SeedColor;
 use crate::{
     ObamifyApp,
     app::{
-        SeedColor, SeedPos,
+        SeedPos,
         morph_sim::{MORPH_SETTLE_STEPS, MORPH_STEPS},
     },
 };
 
-/// 50 fps is the fastest rate every browser/viewer plays correctly (delay of 2 cs; anything
-/// lower is clamped to ~10 fps by browsers). The live preview is interpolated between physics
-/// steps, and so are the gif frames, so the motion matches the app.
-pub const GIF_FRAMERATE: u32 = 50;
-/// Video export runs at the app's own refresh rate.
-pub const VIDEO_FRAMERATE: u32 = 60;
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{FileType, GIF_RESOLUTIONS, MAX_COMPRESSION, SizePreset};
 
-/// Video size/quality trade-off (x264 CRF: lower = bigger file, closer to the original).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoQuality {
-    Small,
-    Balanced,
-    High,
-    Maximum,
-}
-impl VideoQuality {
-    pub const ALL: [VideoQuality; 4] = [Self::Small, Self::Balanced, Self::High, Self::Maximum];
-    pub fn crf(self) -> u32 {
-        match self {
-            Self::Small => 33,
-            Self::Balanced => 24,
-            Self::High => 18,
-            Self::Maximum => 10,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Small => "smaller file",
-            Self::Balanced => "balanced",
-            Self::High => "high quality",
-            Self::Maximum => "maximum quality",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExportFormat {
-    Gif,
-    /// Lossless-quality H.264 mp4 made by piping the app's exact RGBA frames into `ffmpeg`
-    /// (native builds only).
-    Video,
-}
-pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
-/// Default morph length (also the default gif length): about the old 140 frames
+#[cfg(target_arch = "wasm32")]
+const GIF_PALETTE_SAMPLEFAC: i32 = 1;
+/// Default morph length (also the default export length)
 pub const MORPH_DEFAULT_SECONDS: f32 = 11.0;
-const MAX_INFLIGHT: usize = 4;
+/// GPU readbacks that may be in flight at once. (The web build keeps the old one-per-tick pacing:
+/// WebGL readbacks only finish between browser frames.)
+const MAX_INFLIGHT: usize = if cfg!(target_arch = "wasm32") { 4 } else { 8 };
+/// How many frames an export captures per UI tick (native: not tied to the monitor's refresh rate)
+pub const CAPTURES_PER_TICK: usize = if cfg!(target_arch = "wasm32") { 1 } else { 4 };
 
-fn frame_delay_cs() -> u16 {
-    (100 / GIF_FRAMERATE) as u16 // 1/100 s
+// ---------------------------------------------------------------- native export (ffmpeg)
+
+/// Native builds only export through ffmpeg: the app's exact RGBA frames are piped into it, and a
+/// gif is made by encoding an mp4 first and then converting that mp4 to a gif.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native {
+    use std::{
+        ffi::OsString,
+        io::{Read, Write},
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU8, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    /// The app plays back at 60 fps, so videos do too.
+    pub const VIDEO_FRAMERATE: f64 = 60.0;
+    /// x264 CRF scale: 0 = best quality / biggest file, 51 = smallest file.
+    pub const MAX_COMPRESSION: u32 = 51;
+    /// A gif has no inter-frame prediction, so it is many times bigger than a video of the same
+    /// size. Resolution is the biggest lever on its file size, so gifs get their own (smaller) list.
+    pub const GIF_RESOLUTIONS: [u32; 5] = [256, 384, 512, 768, 1024];
+    pub const DEFAULT_GIF_RESOLUTION: u32 = 512;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FileType {
+        Mp4,
+        Webm,
+        Mkv,
+        Gif,
+    }
+    impl FileType {
+        pub const ALL: [FileType; 4] = [Self::Mp4, Self::Webm, Self::Mkv, Self::Gif];
+        pub fn ext(self) -> &'static str {
+            match self {
+                Self::Mp4 => "mp4",
+                Self::Webm => "webm",
+                Self::Mkv => "mkv",
+                Self::Gif => "gif",
+            }
+        }
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Mp4 => ".mp4  (H.264, plays everywhere)",
+                Self::Webm => ".webm  (VP9, good for the web)",
+                Self::Mkv => ".mkv  (H.264 in Matroska)",
+                Self::Gif => ".gif  (made from an mp4 by ffmpeg)",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SizePreset {
+        Small,
+        Balanced,
+        High,
+        Maximum,
+    }
+    impl SizePreset {
+        pub const ALL: [SizePreset; 4] = [Self::Small, Self::Balanced, Self::High, Self::Maximum];
+        pub fn label(self) -> &'static str {
+            match self {
+                Self::Small => "small file",
+                Self::Balanced => "balanced",
+                Self::High => "high quality",
+                Self::Maximum => "maximum quality (huge file)",
+            }
+        }
+        /// Value of the compression slider this preset stands for.
+        pub fn compression(self) -> u32 {
+            match self {
+                Self::Small => 28,
+                Self::Balanced => 20,
+                Self::High => 12,
+                Self::Maximum => 5,
+            }
+        }
+        pub fn from_compression(c: u32) -> Option<Self> {
+            Self::ALL.into_iter().find(|p| p.compression() == c)
+        }
+    }
+
+    /// What the compression slider means for a gif.
+    pub struct GifParams {
+        pub fps: f64,
+        pub colors: u32,
+        pub dither: &'static str,
+    }
+    pub fn gif_params(c: u32) -> GifParams {
+        GifParams {
+            fps: match c {
+                0..=10 => 50.0,
+                11..=16 => 100.0 / 3.0,
+                17..=24 => 25.0,
+                25..=34 => 20.0,
+                35..=44 => 15.0,
+                _ => 12.5,
+            },
+            colors: match c {
+                0..=24 => 256,
+                25..=34 => 128,
+                35..=44 => 64,
+                _ => 32,
+            },
+            // The picture is flat-coloured cells, so dithering only adds noise that LZW can't
+            // compress: sierra dithering made files ~3x bigger with no visible difference.
+            dither: match c {
+                0..=10 => "bayer:bayer_scale=5",
+                _ => "none",
+            },
+        }
+    }
+
+    /// Frames per second the app has to capture for this export.
+    pub fn capture_fps(file_type: FileType, compression: u32) -> f64 {
+        match file_type {
+            FileType::Gif => gif_params(compression).fps,
+            _ => VIDEO_FRAMERATE,
+        }
+    }
+
+    /// Short description of what the chosen settings produce.
+    pub fn describe(file_type: FileType, compression: u32) -> String {
+        match file_type {
+            FileType::Gif => {
+                let g = gif_params(compression);
+                format!("{} colours, {:.1} fps. Recorded as mp4, then converted to gif.", g.colors, g.fps)
+            }
+            FileType::Webm => format!("60 fps, VP9 quality {}", vp9_crf(compression)),
+            _ => format!("60 fps, H.264 quality {compression}"),
+        }
+    }
+
+    fn vp9_crf(c: u32) -> u32 {
+        ((c as f32 * 1.25).round() as u32).min(63)
+    }
+
+    /// Looks for ffmpeg: a `FFmpeg` folder in the root folder (working directory, or next to /
+    /// above the executable, e.g. when running from `target/release`), then the system PATH.
+    pub fn find_ffmpeg() -> OsString {
+        let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            roots.push(cwd);
+        }
+        if let Ok(path) = std::env::current_exe() {
+            roots.extend(path.ancestors().skip(1).take(4).map(|p| p.to_path_buf()));
+        }
+        roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))); // project root
+        for root in roots {
+            for dir in ["FFmpeg", "ffmpeg"] {
+                for sub in ["", "bin"] {
+                    let candidate = root.join(dir).join(sub).join(exe);
+                    if candidate.is_file() {
+                        return candidate.into_os_string();
+                    }
+                }
+            }
+        }
+        "ffmpeg".into() // system PATH
+    }
+
+    pub fn ffmpeg_available() -> bool {
+        Command::new(find_ffmpeg())
+            .arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    pub struct Job {
+        pub size: (u32, u32),
+        pub fps: f64,
+        pub file_type: FileType,
+        pub compression: u32,
+        pub out_path: PathBuf,
+        /// gif only: keep the intermediate mp4 next to the gif
+        pub keep_mp4: bool,
+    }
+
+    pub struct Worker {
+        pub tx: mpsc::SyncSender<Vec<u8>>,
+        pub handle: thread::JoinHandle<Result<(), String>>,
+        /// 0 = encoding, 1 = converting to gif
+        pub phase: Arc<AtomicU8>,
+        pub cancel: Arc<AtomicBool>,
+    }
+
+    fn temp_file(ext: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("obamify_{}_{}.{ext}", std::process::id(), nanos))
+    }
+
+    const TO_YUV: &str = "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv";
+
+    /// Starts ffmpeg and a thread that feeds it raw RGBA frames (`Worker::tx`).
+    pub fn spawn(job: Job) -> Result<Worker, String> {
+        let ffmpeg = find_ffmpeg();
+        let is_gif = job.file_type == FileType::Gif;
+        let encode_path = if is_gif { temp_file("mp4") } else { job.out_path.clone() };
+        // gif only: the palette is built *while recording* (in the same ffmpeg run that writes the
+        // intermediate mp4), so afterwards only the colour-mapping pass is left
+        let palette_path = temp_file("png");
+
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
+            .arg("-s")
+            .arg(format!("{}x{}", job.size.0, job.size.1))
+            .arg("-r")
+            .arg(format!("{:.5}", job.fps))
+            .args(["-i", "-"]);
+        match job.file_type {
+            // intermediate file: near-lossless and full colour resolution, so the gif is made
+            // from (almost) exactly what the app drew
+            FileType::Gif => {
+                cmd.arg("-filter_complex")
+                    .arg(format!(
+                        "[0:v]split[a][b];[a]palettegen=max_colors={}:stats_mode=full[p];\
+                         [b]{TO_YUV},format=yuv444p[v]",
+                        gif_params(job.compression).colors
+                    ))
+                    .args(["-map", "[v]"])
+                    .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "6"])
+                    .args(["-pix_fmt", "yuv444p"]);
+            }
+            FileType::Webm => {
+                cmd.arg("-vf")
+                    .arg(format!("{TO_YUV},format=yuv420p"))
+                    .args(["-c:v", "libvpx-vp9", "-b:v", "0", "-row-mt", "1"])
+                    .args(["-deadline", "good", "-cpu-used", "6"])
+                    .arg("-crf")
+                    .arg(vp9_crf(job.compression).to_string())
+                    .args(["-pix_fmt", "yuv420p"]);
+            }
+            FileType::Mp4 | FileType::Mkv => {
+                cmd.arg("-vf")
+                    .arg(format!("{TO_YUV},format=yuv420p"))
+                    .args(["-c:v", "libx264", "-preset", "veryfast"])
+                    .arg("-crf")
+                    .arg(job.compression.to_string())
+                    .args(["-pix_fmt", "yuv420p"]);
+                if job.file_type == FileType::Mp4 {
+                    cmd.args(["-movflags", "+faststart"]);
+                }
+            }
+        }
+        cmd.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+            .arg("-an")
+            .arg(&encode_path);
+        if is_gif {
+            // second output: the palette (one png, written when the input ends)
+            cmd.args(["-map", "[p]", "-frames:v", "1", "-update", "1"])
+                .arg(&palette_path);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "could not start ffmpeg ({e}). Put ffmpeg in a folder named FFmpeg next to the app \
+                 (or in the project folder), or install it on your PATH"
+            )
+        })?;
+        let mut stdin = child.stdin.take().ok_or("no ffmpeg stdin")?;
+        let mut stderr = child.stderr.take().ok_or("no ffmpeg stderr")?;
+        // drain stderr so ffmpeg can never block on a full pipe; also gives readable errors
+        let log_thread = thread::spawn(move || {
+            let mut s = String::new();
+            let _ = stderr.read_to_string(&mut s);
+            s
+        });
+
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(6);
+        let phase = Arc::new(AtomicU8::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (phase_t, cancel_t) = (Arc::clone(&phase), Arc::clone(&cancel));
+
+        let handle = thread::spawn(move || -> Result<(), String> {
+            // removes the temp mp4 (gif) or the unfinished output file (video), and the palette
+            let cleanup = |tmp: &Path| {
+                let _ = std::fs::remove_file(tmp);
+                let _ = std::fs::remove_file(&palette_path);
+            };
+            let mut write_failed = false;
+            for frame in rx {
+                if cancel_t.load(Ordering::Relaxed) {
+                    break;
+                }
+                if stdin.write_all(&frame).is_err() {
+                    write_failed = true;
+                    break;
+                }
+            }
+            drop(stdin); // end of input: ffmpeg finalises the file
+            if cancel_t.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                cleanup(&encode_path);
+                return Err("cancelled".into());
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            let log = log_thread.join().unwrap_or_default();
+            if cancel_t.load(Ordering::Relaxed) {
+                cleanup(&encode_path); // cancelled while ffmpeg was finishing
+                return Err("cancelled".into());
+            }
+            if write_failed || !status.success() {
+                cleanup(&encode_path);
+                return Err(format!("ffmpeg failed ({status}): {}", log.trim()));
+            }
+            if is_gif {
+                phase_t.store(1, Ordering::Relaxed);
+                let result = convert_to_gif(
+                    &ffmpeg,
+                    &encode_path,
+                    &palette_path,
+                    &job.out_path,
+                    job.compression,
+                );
+                let _ = std::fs::remove_file(&palette_path);
+                if result.is_ok() && job.keep_mp4 {
+                    let keep = job.out_path.with_extension("mp4");
+                    if std::fs::rename(&encode_path, &keep).is_err() {
+                        // different drive: copy instead
+                        let _ = std::fs::copy(&encode_path, &keep);
+                        cleanup(&encode_path);
+                    }
+                } else {
+                    cleanup(&encode_path);
+                }
+                result?;
+            }
+            Ok(())
+        });
+        Ok(Worker {
+            tx,
+            handle,
+            phase,
+            cancel,
+        })
+    }
+
+    /// mp4 -> gif using the palette that was made from the whole clip while recording (much better
+    /// than a fixed palette, and it saves a full extra pass over the video).
+    fn convert_to_gif(
+        ffmpeg: &OsString,
+        input: &Path,
+        palette: &Path,
+        output: &Path,
+        compression: u32,
+    ) -> Result<(), String> {
+        let g = gif_params(compression);
+        let graph = format!(
+            "[0:v][1:v]paletteuse=dither={}:diff_mode=rectangle",
+            g.dither
+        );
+        let out = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+            .arg(input)
+            .arg("-i")
+            .arg(palette)
+            .args(["-lavfi", graph.as_str(), "-loop", "0"])
+            .arg(output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .map_err(|e| format!("could not run ffmpeg: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "gif conversion failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- web gif settings
+
+/// Gif frame delay (1/100 s) for a compression level 0..=1: 2 cs (50 fps) up to 6 cs (~17 fps).
+#[cfg(target_arch = "wasm32")]
+fn delay_for(compression: f32) -> u16 {
+    2 + (compression.clamp(0.0, 1.0) * 4.0).round() as u16
+}
+
+#[cfg(target_arch = "wasm32")]
+fn palette_size_for(compression: f32) -> usize {
+    if compression < 0.34 {
+        256
+    } else if compression < 0.67 {
+        128
+    } else {
+        64
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum GifStatus {
     None,
     Recording,
+    /// All frames captured; ffmpeg is finishing the file (and converting it, for a gif)
+    #[cfg(not(target_arch = "wasm32"))]
+    Finishing,
     #[cfg(not(target_arch = "wasm32"))]
     Complete(PathBuf),
     #[cfg(target_arch = "wasm32")]
@@ -89,306 +466,14 @@ impl GifStatus {
 struct InFlight {
     buffer: wgpu::Buffer,
     ready: Arc<AtomicBool>,
-    /// true: buffer holds palette indices made on the GPU
-    /// false: buffer holds padded RGBA (web build)
-    indexed: bool,
-}
-
-// ---------------------------------------------------------------- encoder thread (native)
-
-#[cfg(not(target_arch = "wasm32"))]
-struct EncoderWorker {
-    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
-    handle: std::thread::JoinHandle<Result<Vec<u8>, String>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_worker(mut encoder: gif::Encoder<Vec<u8>>, size: (u32, u32)) -> EncoderWorker {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    let handle = std::thread::spawn(move || {
-        for indices in rx {
-            let mut frame =
-                gif::Frame::from_indexed_pixels(size.0 as u16, size.1 as u16, indices, None);
-            frame.delay = frame_delay_cs();
-            if let Err(e) = encoder.write_frame(&frame) {
-                return Err(e.to_string());
-            }
-        }
-        encoder.into_inner().map_err(|e| e.to_string())
-    });
-    EncoderWorker { tx, handle }
-}
-
-/// Finds ffmpeg: a `FFmpeg` folder in the root folder (working directory, or next to / above the
-/// executable, e.g. when running from `target/release`), then the system PATH.
-#[cfg(not(target_arch = "wasm32"))]
-fn find_ffmpeg() -> std::ffi::OsString {
-    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(path) = std::env::current_exe() {
-        roots.extend(path.ancestors().skip(1).take(4).map(|p| p.to_path_buf()));
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR"))); // project root
-    for root in roots {
-        for dir in ["FFmpeg", "ffmpeg"] {
-            for sub in ["", "bin"] {
-                let candidate = root.join(dir).join(sub).join(exe);
-                if candidate.is_file() {
-                    return candidate.into_os_string();
-                }
-            }
-        }
-    }
-    "ffmpeg".into() // system PATH
-}
-
-/// Streams raw RGBA frames into an `ffmpeg` process that writes the mp4.
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_video_worker(
-    size: (u32, u32),
-    fps: u32,
-    crf: u32,
-    path: &std::path::Path,
-) -> Result<EncoderWorker, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(find_ffmpeg())
-        .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
-        .arg("-s")
-        .arg(format!("{}x{}", size.0, size.1))
-        .arg("-r")
-        .arg(fps.to_string())
-        .args(["-i", "-"])
-        // keep every pixel: only crop a stray odd row/column (yuv420 needs even sizes);
-        // bt709 so colours look the same in players as in the app
-        .args([
-            "-vf",
-            "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
-        ])
-        .args(["-c:v", "libx264", "-preset", "veryfast"])
-        .arg("-crf")
-        .arg(crf.to_string())
-        .args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
-        .args(["-pix_fmt", "yuv420p", "-movflags", "+faststart"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            format!("could not start ffmpeg ({e}). Put ffmpeg in a 'FFmpeg' folder in the root folder, or install it on your PATH")
-        })?;
-    let mut stdin = child.stdin.take().ok_or("no ffmpeg stdin")?;
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
-    let handle = std::thread::spawn(move || {
-        for frame in rx {
-            if stdin.write_all(&frame).is_err() {
-                return Err("ffmpeg stopped unexpectedly".to_string());
-            }
-        }
-        drop(stdin); // end of input: ffmpeg finalises the file
-        match child.wait() {
-            Ok(st) if st.success() => Ok(Vec::new()),
-            Ok(st) => Err(format!("ffmpeg failed ({st})")),
-            Err(e) => Err(e.to_string()),
-        }
-    });
-    Ok(EncoderWorker { tx, handle })
-}
-
-// ---------------------------------------------------------------- GPU quantizer (native)
-
-#[cfg(not(target_arch = "wasm32"))]
-const QUANT_SHADER: &str = r#"
-struct P { width: u32, height: u32, row_words: u32, total: u32 }
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> src: array<u32>;
-@group(0) @binding(2) var<storage, read> pal: array<u32>;
-@group(0) @binding(3) var<storage, read_write> out: array<u32>;
-
-fn nearest(px: u32) -> u32 {
-    let r = i32(px & 255u);
-    let g = i32((px >> 8u) & 255u);
-    let b = i32((px >> 16u) & 255u);
-    var best = 0u;
-    var bd = 2147483647;
-    for (var i = 0u; i < 256u; i++) {
-        let c = pal[i];
-        let dr = r - i32(c & 255u);
-        let dg = g - i32((c >> 8u) & 255u);
-        let db = b - i32((c >> 16u) & 255u);
-        let d = dr * dr + dg * dg + db * db;
-        if (d < bd) { bd = d; best = i; }
-    }
-    return best;
-}
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let base = gid.x * 4u;
-    if (base >= p.total) { return; }
-    var packed = 0u;
-    for (var k = 0u; k < 4u; k++) {
-        let i = base + k;
-        if (i < p.total) {
-            let y = i / p.width;
-            let x = i % p.width;
-            let idx = nearest(src[y * p.row_words + x]);
-            packed |= idx << (8u * k);
-        }
-    }
-    out[gid.x] = packed;
-}
-"#;
-
-#[cfg(not(target_arch = "wasm32"))]
-struct GpuQuant {
-    pipeline: wgpu::ComputePipeline,
-    bind_group: wgpu::BindGroup,
-    src: wgpu::Buffer, // padded RGBA copy of the colour texture
-    width: u32,
-    height: u32,
-    padded_bpr: u32,
-    out: wgpu::Buffer, // packed palette indices
-    out_bytes: u64,
-    groups: u32,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl GpuQuant {
-    fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        palette_rgb: &[u8],
-    ) -> Self {
-        use wgpu::BufferUsages as U;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded_bpr = (width * 4).div_ceil(align) * align;
-        let total = width * height;
-        let words = total.div_ceil(4);
-        let out_bytes = words as u64 * 4;
-
-        let mk = |label: &str, size: u64, usage: U| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let src = mk(
-            "gif src",
-            padded_bpr as u64 * height as u64,
-            U::STORAGE | U::COPY_DST,
-        );
-        let out = mk("gif out", out_bytes, U::STORAGE | U::COPY_SRC);
-        let pal_buf = mk("gif palette", 256 * 4, U::STORAGE | U::COPY_DST);
-        let params = mk("gif params", 16, U::UNIFORM | U::COPY_DST);
-
-        let n = (palette_rgb.len() / 3).max(1);
-        let pal_words: Vec<u32> = (0..256usize)
-            .map(|i| {
-                let k = if i < n { i } else { 0 };
-                let r = *palette_rgb.get(k * 3).unwrap_or(&0) as u32;
-                let g = *palette_rgb.get(k * 3 + 1).unwrap_or(&0) as u32;
-                let b = *palette_rgb.get(k * 3 + 2).unwrap_or(&0) as u32;
-                r | (g << 8) | (b << 16)
-            })
-            .collect();
-        queue.write_buffer(&pal_buf, 0, bytemuck::cast_slice(&pal_words));
-        let p: [u32; 4] = [width, height, padded_bpr / 4, total];
-        queue.write_buffer(&params, 0, bytemuck::cast_slice(&p));
-
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("gif quantize"),
-            source: wgpu::ShaderSource::Wgsl(QUANT_SHADER.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("gif quantize"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("gif quantize"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: src.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: pal_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: out.as_entire_binding(),
-                },
-            ],
-        });
-
-        println!("[obamify] gif: GPU colour quantization + background encoder");
-        Self {
-            pipeline,
-            bind_group,
-            src,
-            width,
-            height,
-            padded_bpr,
-            out,
-            out_bytes,
-            groups: words.div_ceil(64),
-        }
-    }
-
-    fn encode(
-        &self,
-        enc: &mut wgpu::CommandEncoder,
-        texture: &wgpu::Texture,
-        readback: &wgpu::Buffer,
-    ) {
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.src,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.padded_bpr),
-                    rows_per_image: Some(self.height),
-                },
-            },
-            wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
-                depth_or_array_layers: 1,
-            },
-        );
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups(self.groups, 1, 1);
-        }
-        enc.copy_buffer_to_buffer(&self.out, 0, readback, 0, self.out_bytes);
-    }
+struct Finishing {
+    handle: std::thread::JoinHandle<Result<(), String>>,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+    cancel: Arc<AtomicBool>,
+    path: PathBuf,
 }
 
 // ---------------------------------------------------------------- recorder
@@ -396,34 +481,58 @@ impl GpuQuant {
 pub struct GifRecorder {
     pub id: u32,
     pub status: GifStatus,
-    pub encoder: Option<gif::Encoder<Vec<u8>>>, // web build only; native uses the worker
-    pub palette: Option<NeuQuant>,
-    /// Width and height of the gif being recorded (set by `init_encoder`)
+    /// Width and height of the export (set when the export starts)
     size: (u32, u32),
     pub frame_count: u32, // frames captured so far
-    /// Longest side of a saved gif. Defaults to the app's own canvas resolution, so the gif is
+    /// Longest side of the export. Defaults to the app's own canvas resolution, so the export is
     /// pixel-for-pixel what the preview renders.
     pub resolution: u32,
-    pub format: ExportFormat,
-    pub video_quality: VideoQuality,
+    /// Positions one physics step before `seeds`, for blending between steps like the preview
+    pub prev_seeds: Vec<SeedPos>,
+    written: u32, // frames handed to the encoder
+    inflight: VecDeque<InFlight>,
+    /// Readback buffers that can be reused (allocating a fresh 16 MB buffer per frame is slow)
+    pool: Vec<wgpu::Buffer>,
+
+    /// How long a whole morph lasts, in seconds. One slider drives both the live preview speed
+    /// and the length of an export.
+    pub morph_secs: f32,
+
+    // ---- native: ffmpeg export
+    /// Is the export pop-up open?
     #[cfg(not(target_arch = "wasm32"))]
-    video_path: Option<PathBuf>,
+    pub export_dialog_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub file_type: FileType,
+    /// 0 (best quality) ..= 51 (smallest file); see `SizePreset`
+    #[cfg(not(target_arch = "wasm32"))]
+    pub compression: u32,
+    /// gif only: also keep the intermediate mp4
+    #[cfg(not(target_arch = "wasm32"))]
+    pub keep_mp4: bool,
+    /// Longest side of a gif export (gifs get a smaller list of sizes than videos, see `resolution`)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub gif_resolution: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    ffmpeg_ok: Option<bool>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worker: Option<native::Worker>,
     /// A frame the encoder queue had no room for yet (the UI thread must never block on it)
     #[cfg(not(target_arch = "wasm32"))]
     pending: Option<Vec<u8>>,
-    /// Positions one physics step before `seeds`, for blending between steps like the preview
-    pub prev_seeds: Vec<SeedPos>,
-    written: u32,         // frames handed to the encoder
-    inflight: VecDeque<InFlight>,
-
-    /// How long a whole morph lasts, in seconds. One slider drives both the live preview speed
-    /// and the length of a saved gif.
-    pub morph_secs: f32,
-
     #[cfg(not(target_arch = "wasm32"))]
-    worker: Option<EncoderWorker>,
+    finishing: Option<Finishing>,
     #[cfg(not(target_arch = "wasm32"))]
-    gpu: Option<GpuQuant>,
+    out_path: Option<PathBuf>,
+
+    // ---- web: in-browser gif
+    #[cfg(target_arch = "wasm32")]
+    pub encoder: Option<gif::Encoder<Vec<u8>>>,
+    #[cfg(target_arch = "wasm32")]
+    pub palette: Option<NeuQuant>,
+    /// 0.0 = best quality (256 colours, 50 fps) .. 1.0 = smallest file (64 colours, ~17 fps)
+    #[cfg(target_arch = "wasm32")]
+    pub gif_compression: f32,
 }
 
 impl GifRecorder {
@@ -431,25 +540,40 @@ impl GifRecorder {
         Self {
             id: 0,
             status: GifStatus::None,
-            encoder: None,
-            palette: None,
             size: (crate::app::DEFAULT_RESOLUTION, crate::app::DEFAULT_RESOLUTION),
             frame_count: 0,
             resolution: crate::app::DEFAULT_RESOLUTION,
-            format: ExportFormat::Gif,
-            video_quality: VideoQuality::Small,
-            #[cfg(not(target_arch = "wasm32"))]
-            video_path: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            pending: None,
             prev_seeds: Vec::new(),
             written: 0,
             inflight: VecDeque::new(),
+            pool: Vec::new(),
             morph_secs: MORPH_DEFAULT_SECONDS,
+            #[cfg(not(target_arch = "wasm32"))]
+            export_dialog_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            file_type: FileType::Mp4,
+            #[cfg(not(target_arch = "wasm32"))]
+            compression: SizePreset::Small.compression(),
+            #[cfg(not(target_arch = "wasm32"))]
+            keep_mp4: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            gif_resolution: native::DEFAULT_GIF_RESOLUTION,
+            #[cfg(not(target_arch = "wasm32"))]
+            ffmpeg_ok: None,
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
             #[cfg(not(target_arch = "wasm32"))]
-            gpu: None,
+            pending: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            finishing: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            out_path: None,
+            #[cfg(target_arch = "wasm32")]
+            encoder: None,
+            #[cfg(target_arch = "wasm32")]
+            palette: None,
+            #[cfg(target_arch = "wasm32")]
+            gif_compression: 0.0,
         }
     }
 
@@ -461,27 +585,32 @@ impl GifRecorder {
         self.status.not_recording()
     }
 
-    /// Total physics steps the gif covers: exactly what the live preview plays.
+    /// Total physics steps an export covers: exactly what the live preview plays.
     const TOTAL_STEPS: u32 = MORPH_STEPS + MORPH_SETTLE_STEPS;
 
-    /// The gif lasts as long as the preview does: `morph_secs` per `MORPH_STEPS` steps, plus the
-    /// settle steps at the same speed.
-    pub fn fps(&self) -> u32 {
-        match self.format {
-            ExportFormat::Gif => GIF_FRAMERATE,
-            ExportFormat::Video => VIDEO_FRAMERATE,
+    /// Frames per second of the export.
+    pub fn fps(&self) -> f64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            native::capture_fps(self.file_type, self.compression)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // exact rate (frame delays are whole 1/100 s), so the gif plays at the preview's speed
+            100.0 / delay_for(self.gif_compression) as f64
         }
     }
 
+    /// The export lasts as long as the preview does: `morph_secs` per `MORPH_STEPS` steps, plus
+    /// the settle steps at the same speed.
     pub fn target_frames(&self) -> u32 {
         let secs = self.morph_secs.max(0.05) as f64 * Self::TOTAL_STEPS as f64 / MORPH_STEPS as f64;
-        ((secs * self.fps() as f64).round() as u32).max(2)
+        ((secs * self.fps()).round() as u32).max(2)
     }
 
-    /// Fractional physics step shown by gif frame `frame` (same pacing as the live preview).
+    /// Fractional physics step shown by export frame `frame` (same pacing as the live preview).
     pub fn step_position(&self, frame: u32) -> f64 {
-        let steps_per_frame =
-            MORPH_STEPS as f64 / (self.morph_secs.max(0.05) as f64 * self.fps() as f64);
+        let steps_per_frame = MORPH_STEPS as f64 / (self.morph_secs.max(0.05) as f64 * self.fps());
         (frame as f64 * steps_per_frame).min(Self::TOTAL_STEPS as f64)
     }
 
@@ -526,11 +655,11 @@ impl GifRecorder {
                 break;
             }
             let inflight = self.inflight.pop_front().unwrap();
-            let data = if self.format == ExportFormat::Video {
-                self.read_rgba(&inflight)
-            } else {
-                self.read_indices(&inflight)
-            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let data = self.read_rgba(&inflight);
+            #[cfg(target_arch = "wasm32")]
+            let data = self.read_indices(&inflight);
+            self.recycle(inflight.buffer);
             self.submit_frame(data)?;
             #[cfg(not(target_arch = "wasm32"))]
             if self.pending.is_some() {
@@ -540,7 +669,15 @@ impl GifRecorder {
         Ok(())
     }
 
-    /// Tightly packed RGBA, exactly the pixels of the colour texture (video export)
+    /// Keeps an (unmapped) readback buffer for the next frame.
+    fn recycle(&mut self, buffer: wgpu::Buffer) {
+        if self.pool.len() < MAX_INFLIGHT + 2 {
+            self.pool.push(buffer);
+        }
+    }
+
+    /// Tightly packed RGBA, exactly the pixels of the colour texture
+    #[cfg(not(target_arch = "wasm32"))]
     fn read_rgba(&self, inflight: &InFlight) -> Vec<u8> {
         let w = self.size.0 as usize;
         let h = self.size.1 as usize;
@@ -548,42 +685,43 @@ impl GifRecorder {
         let padded = (w * 4).div_ceil(align) * align;
         let mapped = inflight.buffer.slice(..).get_mapped_range();
         let mut v = Vec::with_capacity(w * h * 4);
-        for y in 0..h {
-            v.extend_from_slice(&mapped[y * padded..y * padded + w * 4]);
+        if padded == w * 4 {
+            // rows are not padded (e.g. 512 / 1024 / 2048 px wide): one copy instead of one per row
+            v.extend_from_slice(&mapped[..w * h * 4]);
+        } else {
+            for y in 0..h {
+                v.extend_from_slice(&mapped[y * padded..y * padded + w * 4]);
+            }
         }
         drop(mapped);
         inflight.buffer.unmap();
         v
     }
 
+    /// padded RGBA -> palette indices on the CPU (web build)
+    #[cfg(target_arch = "wasm32")]
     fn read_indices(&self, inflight: &InFlight) -> Vec<u8> {
         let w = self.size.0 as usize;
         let h = self.size.1 as usize;
         let mapped = inflight.buffer.slice(..).get_mapped_range();
-        let out = if inflight.indexed {
-            mapped[..w * h].to_vec()
-        } else {
-            // padded RGBA -> palette indices on the CPU (web build)
-            let nq = self.palette.as_ref().unwrap();
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-            let padded = (w * 4).div_ceil(align) * align;
-            let mut v = Vec::with_capacity(w * h);
-            for y in 0..h {
-                let row = &mapped[y * padded..y * padded + w * 4];
-                v.extend(row.chunks_exact(4).map(|p| nq.index_of(p) as u8));
-            }
-            v
-        };
+        let nq = self.palette.as_ref().unwrap();
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+        let padded = (w * 4).div_ceil(align) * align;
+        let mut v = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let row = &mapped[y * padded..y * padded + w * 4];
+            v.extend(row.chunks_exact(4).map(|p| nq.index_of(p) as u8));
+        }
         drop(mapped);
         inflight.buffer.unmap();
-        out
+        v
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn submit_frame(&mut self, indices: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
+    fn submit_frame(&mut self, data: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::mpsc::TrySendError;
         let tx = self.worker.as_ref().ok_or("No encoder")?.tx.clone();
-        match tx.try_send(indices) {
+        match tx.try_send(data) {
             Ok(()) => self.written += 1,
             // encoder is behind: keep the frame and retry next UI frame instead of blocking
             Err(TrySendError::Full(frame)) => self.pending = Some(frame),
@@ -597,7 +735,7 @@ impl GifRecorder {
         let encoder = self.encoder.as_mut().ok_or("No encoder")?;
         let mut frame =
             gif::Frame::from_indexed_pixels(self.size.0 as u16, self.size.1 as u16, indices, None);
-        frame.delay = frame_delay_cs();
+        frame.delay = delay_for(self.gif_compression);
         encoder.write_frame(&frame)?;
         self.written += 1;
         Ok(())
@@ -610,7 +748,7 @@ impl GifRecorder {
                 drop(w.tx);
                 match w.handle.join() {
                     Ok(Err(e)) => e,
-                    Ok(Ok(_)) => "encoder stopped early".to_string(),
+                    Ok(Ok(())) => "encoder stopped early".to_string(),
                     Err(_) => "encoder thread panicked".to_string(),
                 }
             }
@@ -618,36 +756,129 @@ impl GifRecorder {
         }
     }
 
-    /// `size`: width and height of the gif (the same as the canvas that gets captured)
-    pub fn init_encoder(
+    // ------------------------------------------------ native: export dialog + ffmpeg
+
+    /// Is ffmpeg available? (checked once each time the export dialog is opened)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ffmpeg_ok(&mut self) -> bool {
+        *self.ffmpeg_ok.get_or_insert_with(native::ffmpeg_available)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_export_dialog(&mut self) {
+        self.ffmpeg_ok = None;
+        self.export_dialog_open = true;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn describe_export(&self) -> String {
+        native::describe(self.file_type, self.compression)
+    }
+
+    /// Longest side of the export: gifs have their own (smaller) setting.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_resolution(&self) -> u32 {
+        if self.file_type == FileType::Gif {
+            self.gif_resolution
+        } else {
+            self.resolution
+        }
+    }
+
+    /// Asks where to save, then starts ffmpeg. `Err("cancelled")` when the save dialog was
+    /// closed. `size`: width and height of the export (the same as the canvas that gets captured).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_export(
         &mut self,
-        active_colors: &[SeedColor],
         size: (u32, u32),
         name: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.size = size;
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.format == ExportFormat::Video {
-            let path = rfd::FileDialog::new()
-                .set_title("save video")
-                .add_filter("mp4 video", &["mp4"])
-                .set_file_name(format!("{}.mp4", name))
-                .save_file()
-                .ok_or("cancelled")?;
-            self.worker = Some(spawn_video_worker(size, VIDEO_FRAMERATE, self.video_quality.crf(), &path)?);
-            self.video_path = Some(path);
-            self.pending = None;
-            self.encoder = None;
-            self.palette = None;
-            self.gpu = None;
-            self.frame_count = 0;
-            self.written = 0;
-            self.prev_seeds.clear();
-            self.inflight.clear();
-            self.status = GifStatus::Recording;
-            return Ok(());
+        let ext = self.file_type.ext();
+        let path = rfd::FileDialog::new()
+            .set_title("save export")
+            .add_filter(ext, &[ext])
+            .set_file_name(format!("{name}.{ext}"))
+            .save_file()
+            .ok_or("cancelled")?;
+        let worker = native::spawn(native::Job {
+            size,
+            fps: self.fps(),
+            file_type: self.file_type,
+            compression: self.compression,
+            out_path: path.clone(),
+            keep_mp4: self.keep_mp4,
+        })?;
+        self.worker = Some(worker);
+        self.out_path = Some(path);
+        self.finishing = None;
+        self.pending = None;
+        self.frame_count = 0;
+        self.written = 0;
+        self.prev_seeds.clear();
+        self.inflight.clear();
+        self.pool.clear(); // the size may have changed
+        self.status = GifStatus::Recording;
+        Ok(())
+    }
+
+    /// All frames are captured: tell ffmpeg there is no more input and let it finish in the
+    /// background (the UI keeps running; see `poll_finish`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish(&mut self, _name: String) -> bool {
+        match (self.worker.take(), self.out_path.take()) {
+            (Some(w), Some(path)) => {
+                drop(w.tx); // lets the thread drain its queue and finish
+                self.finishing = Some(Finishing {
+                    handle: w.handle,
+                    phase: w.phase,
+                    cancel: w.cancel,
+                    path,
+                });
+                self.status = GifStatus::Finishing;
+            }
+            _ => self.status = GifStatus::Error("No encoder".to_string()),
         }
-        let _ = name;
+        true
+    }
+
+    /// Call every UI frame while `status` is `Finishing`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn poll_finish(&mut self) {
+        if !matches!(self.status, GifStatus::Finishing) {
+            return;
+        }
+        let done = self.finishing.as_ref().is_some_and(|f| f.handle.is_finished());
+        if done {
+            let f = self.finishing.take().unwrap();
+            self.status = match f.handle.join() {
+                Ok(Ok(())) => GifStatus::Complete(f.path),
+                Ok(Err(e)) => GifStatus::Error(e),
+                Err(_) => GifStatus::Error("encoder thread panicked".to_string()),
+            };
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finishing_text(&self) -> &'static str {
+        match &self.finishing {
+            Some(f) if f.phase.load(Ordering::Relaxed) == 1 => {
+                "converting to gif... (this can take a while)"
+            }
+            _ => "finishing file...",
+        }
+    }
+
+    // ------------------------------------------------ web: gif in the browser
+
+    /// `size`: width and height of the gif (the same as the canvas that gets captured)
+    #[cfg(target_arch = "wasm32")]
+    pub fn init_encoder(
+        &mut self,
+        active_colors: &[SeedColor],
+        size: (u32, u32),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.size = size;
         let colors = active_colors
             .iter()
             .flat_map(|s| {
@@ -655,7 +886,11 @@ impl GifRecorder {
                     .map(|f| (if f == 1.0 { 255.0 } else { f * 256.0 }) as u8)
             })
             .collect::<Vec<u8>>();
-        let gif_palette = NeuQuant::new(GIF_PALETTE_SAMPLEFAC, 256, &colors);
+        let gif_palette = NeuQuant::new(
+            GIF_PALETTE_SAMPLEFAC,
+            palette_size_for(self.gif_compression),
+            &colors,
+        );
         let mut encoder = gif::Encoder::new(
             vec![],
             size.0 as u16,
@@ -664,17 +899,7 @@ impl GifRecorder {
         )?;
         encoder.set_repeat(gif::Repeat::Infinite)?;
         self.palette = Some(gif_palette);
-
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.worker = Some(spawn_worker(encoder, size));
-            self.encoder = None;
-            self.gpu = None; // rebuilt with the new palette on first frame
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.encoder = Some(encoder);
-        }
+        self.encoder = Some(encoder);
 
         self.frame_count = 0;
         self.written = 0;
@@ -684,76 +909,32 @@ impl GifRecorder {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn finish_encoder(&mut self) -> Result<Vec<u8>, String> {
-        match self.worker.take() {
-            Some(w) => {
-                drop(w.tx); // lets the thread drain its queue and finish
-                match w.handle.join() {
-                    Ok(r) => r,
-                    Err(_) => Err("encoder thread panicked".to_string()),
-                }
-            }
-            None => Err("No encoder".to_string()),
-        }
-    }
-
     #[cfg(target_arch = "wasm32")]
-    fn finish_encoder(&mut self) -> Result<Vec<u8>, String> {
-        match self.encoder.take() {
+    pub fn finish(&mut self, name: String) -> bool {
+        let data = match self.encoder.take() {
             Some(e) => e.into_inner().map_err(|e| e.to_string()),
             None => Err("No encoder".to_string()),
-        }
-    }
-
-    pub fn finish(&mut self, name: String) -> bool {
-        let data = self.finish_encoder();
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.format == ExportFormat::Video {
-            match (data, self.video_path.take()) {
-                (Ok(_), Some(path)) => self.status = GifStatus::Complete(path),
-                (Err(e), _) => self.status = GifStatus::Error(e),
-                _ => self.status = GifStatus::Error("video path missing".into()),
-            }
-            return true;
-        }
+        };
         match (self.status.clone(), data) {
             (GifStatus::Recording, Ok(data)) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let file = rfd::FileDialog::new()
-                        .set_title("save gif")
-                        .add_filter("gif", &["gif"])
-                        .set_file_name(format!("{}.gif", name))
-                        .save_file();
-                    if let Some(path) = file {
-                        std::fs::write(&path, data).unwrap();
-                        self.status = GifStatus::Complete(path);
-                    } else {
-                        return false;
-                    }
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.status = GifStatus::None;
-                    use wasm_bindgen_futures::spawn_local;
-                    let status_ptr: *mut GifStatus = &mut self.status;
+                self.status = GifStatus::None;
+                use wasm_bindgen_futures::spawn_local;
+                let status_ptr: *mut GifStatus = &mut self.status;
 
-                    spawn_local(async move {
-                        if let Some(handle) = rfd::AsyncFileDialog::new()
-                            .set_title("Recording complete!")
-                            .set_file_name(format!("{}.gif", name))
-                            .save_file()
-                            .await
-                        {
-                            handle.write(&data).await.ok();
-                            // SAFETY: the eframe app is long-lived.
-                            unsafe {
-                                *status_ptr = GifStatus::Complete;
-                            }
+                spawn_local(async move {
+                    if let Some(handle) = rfd::AsyncFileDialog::new()
+                        .set_title("Recording complete!")
+                        .set_file_name(format!("{}.gif", name))
+                        .save_file()
+                        .await
+                    {
+                        handle.write(&data).await.ok();
+                        // SAFETY: the eframe app is long-lived.
+                        unsafe {
+                            *status_ptr = GifStatus::Complete;
                         }
-                    });
-                }
+                    }
+                });
             }
             (a, b) => {
                 self.status =
@@ -765,16 +946,27 @@ impl GifRecorder {
 
     pub fn stop(&mut self) {
         self.status = GifStatus::None;
-        self.encoder = None;
-        self.palette = None;
         self.frame_count = 0;
         self.written = 0;
+        self.prev_seeds.clear();
         self.inflight.clear();
+        self.pool.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.worker = None;
-            self.gpu = None;
+            // tell ffmpeg's thread to give up (and clean up its temp files)
+            if let Some(w) = self.worker.take() {
+                w.cancel.store(true, Ordering::Relaxed);
+            }
             self.pending = None;
+            self.out_path = None;
+            if let Some(f) = self.finishing.take() {
+                f.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.encoder = None;
+            self.palette = None;
         }
         self.id += 1;
     }
@@ -792,114 +984,13 @@ impl GifRecorder {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ObamifyApp {
-    /// Queue a capture of the current colour texture (GPU-quantized).
+    /// Queue a readback of the colour texture's raw RGBA pixels (no quantization).
     pub fn get_color_image_data(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (width, height) = self.size;
-        if self.gif_recorder.format == ExportFormat::Video {
-            return self.queue_rgba_readback(device, queue);
-        }
-        if self.gif_recorder.gpu.is_none() {
-            let pal = self
-                .gif_recorder
-                .palette
-                .as_ref()
-                .ok_or("No palette")?
-                .color_map_rgb();
-            self.gif_recorder.gpu = Some(GpuQuant::new(device, queue, width, height, &pal));
-        }
-        let gpu = self.gif_recorder.gpu.as_ref().unwrap();
-
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gif readback"),
-            size: gpu.out_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("gif capture"),
-        });
-        gpu.encode(&mut encoder, &self.color_tex, &readback);
-        queue.submit(Some(encoder.finish()));
-
-        let ready = Arc::new(AtomicBool::new(false));
-        let ready_in_cb = Arc::clone(&ready);
-        readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                if res.is_ok() {
-                    ready_in_cb.store(true, Ordering::Release);
-                }
-            });
-        self.gif_recorder.inflight.push_back(InFlight {
-            buffer: readback,
-            ready,
-            indexed: true,
-        });
-        Ok(())
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl ObamifyApp {
-    /// Queue a readback of the colour texture's raw RGBA pixels (no quantization).
-    fn queue_rgba_readback(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let (width, height) = self.size;
-        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let padded = (width * 4).div_ceil(align) * align;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("video readback"),
-            size: padded as u64 * height as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("video capture"),
-        });
-        encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.color_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: Some(height),
-                },
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(Some(encoder.finish()));
-        let ready = Arc::new(AtomicBool::new(false));
-        let ready_in_cb = Arc::clone(&ready);
-        readback
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                if res.is_ok() {
-                    ready_in_cb.store(true, Ordering::Release);
-                }
-            });
-        self.gif_recorder.inflight.push_back(InFlight {
-            buffer: readback,
-            ready,
-            indexed: false,
-        });
-        Ok(())
+        self.queue_rgba_readback(device, queue, "export readback")
     }
 }
 
@@ -910,15 +1001,30 @@ impl ObamifyApp {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.queue_rgba_readback(device, queue, "color readback")
+    }
+}
+
+impl ObamifyApp {
+    fn queue_rgba_readback(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let (width, height) = self.size;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let padded = (width * 4).div_ceil(align) * align;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("color readback"),
-            size: padded as u64 * height as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let size_bytes = padded as u64 * height as u64;
+        let readback = match self.gif_recorder.pool.pop() {
+            Some(buffer) if buffer.size() == size_bytes => buffer,
+            _ => device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("copy color_tex -> buffer"),
         });
@@ -957,7 +1063,6 @@ impl ObamifyApp {
         self.gif_recorder.inflight.push_back(InFlight {
             buffer: readback,
             ready,
-            indexed: false,
         });
         Ok(())
     }
