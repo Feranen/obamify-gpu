@@ -10,6 +10,8 @@ revolutionary new technology that turns any image into obama
 
 # How to use
 
+**After saving a GIF, I recommend compressing it, because the saved GIF could be several hundred megabytes.**
+
 **Use the ui at the top of the window to control the animation, choose between saved transformations, and generate new ones.** You can change the source image and target image, and choose how they are cropped to a square (tip: if both the images are faces, try making the eyes overlap). You can also change these advanced settings:
 | Setting               | Description                                                                                     |
 |-----------------------|-------------------------------------------------------------------------------------------------|

@@ -11,7 +11,6 @@ use crate::app::calculate::util::CropScale;
 use crate::app::calculate::util::GenerationSettings;
 use crate::app::calculate::util::SourceImg;
 use crate::app::calculate::util::fit_dims;
-use crate::app::gif_recorder::GIF_RESOLUTION;
 use crate::app::gif_recorder::GifStatus;
 use crate::app::preset::Preset;
 use crate::app::preset::UnprocessedPreset;
@@ -228,12 +227,34 @@ impl App for ObamifyApp {
                         // 3. capture the frame just rendered, then advance the sim
                         match self.get_color_image_data(device, &rs.queue) {
                             Ok(()) => {
-                                // the whole morph is spread evenly over the gif's frames
-                                let steps = self.gif_recorder.steps_after_capture();
                                 self.gif_recorder.frame_count += 1;
-                                for _ in 0..steps {
+                                // Position for the next frame, blended between two physics
+                                // steps exactly like the live preview does.
+                                let pos = self
+                                    .gif_recorder
+                                    .step_position(self.gif_recorder.frame_count);
+                                let base = pos.floor() as u32;
+                                let frac = (pos - base as f64) as f32;
+                                let n = self.seeds.len();
+                                if self.gif_recorder.prev_seeds.len() != n {
+                                    self.gif_recorder.prev_seeds = self.seeds.clone();
+                                }
+                                // afterwards: prev_seeds = step `base`, seeds = step `base + 1`
+                                while self.sim.steps <= base {
+                                    self.gif_recorder.prev_seeds.copy_from_slice(&self.seeds);
                                     self.sim.update(&mut self.seeds, self.size);
                                 }
+                                if self.render_seeds.len() != n {
+                                    self.render_seeds = self.seeds.clone();
+                                }
+                                let prev = &self.gif_recorder.prev_seeds;
+                                for ((out, p), q) in
+                                    self.render_seeds.iter_mut().zip(prev).zip(&self.seeds)
+                                {
+                                    out.xy[0] = p.xy[0] + (q.xy[0] - p.xy[0]) * frac;
+                                    out.xy[1] = p.xy[1] + (q.xy[1] - p.xy[1]) * frac;
+                                }
+                                interpolated = true;
                             }
                             Err(e) => {
                                 self.gif_recorder.status = GifStatus::Error(e.to_string());
@@ -360,6 +381,30 @@ impl App for ObamifyApp {
                                 self.gui.animate = true;
                                 self.sim.prepare_play(&mut self.seeds, self.reverse);
                             }
+                            ui.horizontal(|ui| {
+                                let mut sizes = vec![512u32, 1024, DEFAULT_RESOLUTION];
+                                sizes.sort_unstable();
+                                sizes.dedup();
+                                egui::ComboBox::from_label("gif size")
+                                    .selected_text(if self.gif_recorder.resolution == DEFAULT_RESOLUTION {
+                                        format!("{} px (same as app)", DEFAULT_RESOLUTION)
+                                    } else {
+                                        format!("{} px", self.gif_recorder.resolution)
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for r in sizes {
+                                            ui.selectable_value(
+                                                &mut self.gif_recorder.resolution,
+                                                r,
+                                                if r == DEFAULT_RESOLUTION {
+                                                    format!("{r} px (same as app)")
+                                                } else {
+                                                    format!("{r} px")
+                                                },
+                                            );
+                                        }
+                                    });
+                            });
                             if ui
                                 .button(if self.reverse {
                                     "save reverse gif"
@@ -371,7 +416,7 @@ impl App for ObamifyApp {
                                 self.gif_recorder.status = GifStatus::Recording;
                                 self.gif_recorder.encoder = None;
                                 // the gif has the same shape as the image
-                                let gif_size = self.canvas_for_current_preset(GIF_RESOLUTION);
+                                let gif_size = self.canvas_for_current_preset(self.gif_recorder.resolution);
                                 if let Err(err) = self
                                     .gif_recorder
                                     .init_encoder(self.colors.read().unwrap().as_ref(), gif_size)
@@ -381,9 +426,6 @@ impl App for ObamifyApp {
                                     self.resize_textures(device, gif_size, false);
                                     self.reset_sim(device, &rs.queue);
                                     self.gui.animate = true;
-                                    for _ in 0..20 {
-                                        self.sim.update(&mut self.seeds, self.size);
-                                    }
                                 }
                             }
 

@@ -10,20 +10,23 @@ use color_quant::NeuQuant;
 
 use crate::{
     ObamifyApp,
-    app::{SeedColor, morph_sim::MORPH_STEPS},
+    app::{
+        SeedColor, SeedPos,
+        morph_sim::{MORPH_SETTLE_STEPS, MORPH_STEPS},
+    },
 };
 
-pub const GIF_FRAMERATE: u32 = 8;
-/// Length of the longest side of a saved gif (the other side follows the image's shape)
-pub const GIF_RESOLUTION: u32 = 400;
-pub const GIF_SPEED: f32 = 1.5;
+/// 50 fps is the fastest rate every browser/viewer plays correctly (delay of 2 cs; anything
+/// lower is clamped to ~10 fps by browsers). The live preview is interpolated between physics
+/// steps, and so are the gif frames, so the motion matches the app.
+pub const GIF_FRAMERATE: u32 = 50;
 pub const GIF_PALETTE_SAMPLEFAC: i32 = 1;
 /// Default morph length (also the default gif length): about the old 140 frames
 pub const MORPH_DEFAULT_SECONDS: f32 = 11.0;
 const MAX_INFLIGHT: usize = 4;
 
 fn frame_delay_cs() -> u16 {
-    ((100.0 / GIF_FRAMERATE as f32) / GIF_SPEED) as u16 // 1/100 s
+    (100 / GIF_FRAMERATE) as u16 // 1/100 s
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +282,11 @@ pub struct GifRecorder {
     /// Width and height of the gif being recorded (set by `init_encoder`)
     size: (u32, u32),
     pub frame_count: u32, // frames captured so far
+    /// Longest side of a saved gif. Defaults to the app's own canvas resolution, so the gif is
+    /// pixel-for-pixel what the preview renders.
+    pub resolution: u32,
+    /// Positions one physics step before `seeds`, for blending between steps like the preview
+    pub prev_seeds: Vec<SeedPos>,
     written: u32,         // frames handed to the encoder
     inflight: VecDeque<InFlight>,
 
@@ -299,8 +307,10 @@ impl GifRecorder {
             status: GifStatus::None,
             encoder: None,
             palette: None,
-            size: (GIF_RESOLUTION, GIF_RESOLUTION),
+            size: (crate::app::DEFAULT_RESOLUTION, crate::app::DEFAULT_RESOLUTION),
             frame_count: 0,
+            resolution: crate::app::DEFAULT_RESOLUTION,
+            prev_seeds: Vec::new(),
             written: 0,
             inflight: VecDeque::new(),
             morph_secs: MORPH_DEFAULT_SECONDS,
@@ -319,18 +329,21 @@ impl GifRecorder {
         self.status.not_recording()
     }
 
+    /// Total physics steps the gif covers: exactly what the live preview plays.
+    const TOTAL_STEPS: u32 = MORPH_STEPS + MORPH_SETTLE_STEPS;
+
+    /// The gif lasts as long as the preview does: `morph_secs` per `MORPH_STEPS` steps, plus the
+    /// settle steps at the same speed.
     pub fn target_frames(&self) -> u32 {
-        ((self.morph_secs * 100.0 / frame_delay_cs() as f32).round() as u32).max(1)
+        let secs = self.morph_secs.max(0.05) as f64 * Self::TOTAL_STEPS as f64 / MORPH_STEPS as f64;
+        ((secs * GIF_FRAMERATE as f64).round() as u32).max(2)
     }
 
-    /// Physics steps to run after capturing the current frame. The whole morph (`MORPH_STEPS`)
-    /// is spread evenly over the gif, so a shorter gif is a faster morph, and the last frame
-    /// always shows the finished picture.
-    pub fn steps_after_capture(&self) -> u32 {
-        let last = (self.target_frames() as u64).saturating_sub(1).max(1);
-        let at = |frame: u64| frame.min(last) * MORPH_STEPS as u64 / last;
-        let f = self.frame_count as u64;
-        (at(f + 1) - at(f)) as u32
+    /// Fractional physics step shown by gif frame `frame` (same pacing as the live preview).
+    pub fn step_position(&self, frame: u32) -> f64 {
+        let steps_per_frame =
+            MORPH_STEPS as f64 / (self.morph_secs.max(0.05) as f64 * GIF_FRAMERATE as f64);
+        (frame as f64 * steps_per_frame).min(Self::TOTAL_STEPS as f64)
     }
 
     /// (frames written, frames wanted) for the progress text
@@ -457,6 +470,7 @@ impl GifRecorder {
 
         self.frame_count = 0;
         self.written = 0;
+        self.prev_seeds.clear();
         self.inflight.clear();
         self.status = GifStatus::Recording;
         Ok(())
