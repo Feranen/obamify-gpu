@@ -65,7 +65,9 @@ console_error_panic_hook = "0.1.7"
 wgpu = { version = "25.0", features = ["webgl"] }
 
 [profile.release]
-opt-level = 3 # fast and small wasm
+opt-level = 3
+lto = true
+codegen-units = 1
 
 # Optimize all dependencies even in debug builds:
 [profile.dev.package."*"]

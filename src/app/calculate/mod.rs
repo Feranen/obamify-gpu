@@ -1,4 +1,8 @@
 #[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_genetic;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_optimal;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, atomic::AtomicBool};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod drawing_process;
@@ -125,6 +129,70 @@ pub fn process_optimal<S: ProgressSink>(
     // let start_time = std::time::Instant::now();
     let (source_pixels, target_pixels, weights) = util::get_images(source_img, &settings)?;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match gpu_genetic::run(
+            &source_pixels,
+            &target_pixels,
+            &weights,
+            &settings,
+            tx,
+            &cancel,
+        ) {
+            Ok(gpu_genetic::GpuResult::Cancelled) => {
+                tx.send(ProgressMsg::Cancelled);
+                return Ok(());
+            }
+            Ok(gpu_genetic::GpuResult::Done(assignments)) => {
+                tx.send(ProgressMsg::Done(Preset {
+                    inner: UnprocessedPreset {
+                        name: unprocessed.name,
+                        width: settings.sidelen,
+                        height: settings.sidelen,
+                        source_img: source_pixels
+                            .iter()
+                            .flat_map(|(r, g, b)| [*r, *g, *b])
+                            .collect(),
+                    },
+                    assignments,
+                }));
+                return Ok(());
+            }
+            Err(e) => println!("GPU path failed ({e}), falling back to CPU"),
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        match gpu_optimal::run(
+            &source_pixels,
+            &target_pixels,
+            &weights,
+            &settings,
+            tx,
+            &cancel,
+        ) {
+            Ok(gpu_optimal::GpuResult::Cancelled) => {
+                tx.send(ProgressMsg::Cancelled);
+                return Ok(());
+            }
+            Ok(gpu_optimal::GpuResult::Done(assignments)) => {
+                tx.send(ProgressMsg::Done(Preset {
+                    inner: UnprocessedPreset {
+                        name: unprocessed.name,
+                        width: settings.sidelen,
+                        height: settings.sidelen,
+                        source_img: source_pixels
+                            .iter()
+                            .flat_map(|(r, g, b)| [*r, *g, *b])
+                            .collect(),
+                    },
+                    assignments,
+                }));
+                return Ok(());
+            }
+            Err(e) => println!("GPU optimal failed ({e}), falling back to CPU"),
+        }
+    }
     let weights = ImgDiffWeights {
         source: source_pixels.clone(),
         target: target_pixels,
@@ -347,7 +415,7 @@ impl Pixel {
     }
 }
 
-const SWAPS_PER_GENERATION_PER_PIXEL: usize = 128;
+const SWAPS_PER_GENERATION_PER_PIXEL: usize = 32;
 
 pub fn process_genetic<S: ProgressSink>(
     unprocessed: UnprocessedPreset,
