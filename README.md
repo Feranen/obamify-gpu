@@ -10,13 +10,11 @@ revolutionary new technology that turns any image into obama
 
 # How to use
 
-**After saving a GIF, I recommend compressing it, because the saved GIF could be several hundred megabytes.**
-
 **Use the ui at the top of the window to control the animation, choose between saved transformations, and generate new ones.** You can change the source image and target image, and choose how they are cropped to a square (tip: if both the images are faces, try making the eyes overlap). You can also change these advanced settings:
 | Setting               | Description                                                                                     |
 |-----------------------|-------------------------------------------------------------------------------------------------|
 | resolution            | How many cells the images will be divided into. Higher resolution will capture more high frequency details. |
-| morph lenght          | Target morph length. In the app, it could take more time. The exported video/GIF will have a morph time as specified. |
+| morph length          | Exact duration of the whole morph, in the app and in exported video/GIF. The morph is simulated once ("baked"), so changing this or pressing play again never re-simulates. |
 | proximity importance  | How much the algorithm changes the original image to make it look like the target image. Increase this if you want a more subtle transformation. |
 | algorithm             | The algorithm used to calculate the assignment of each pixel. Optimal will find the mathematically optimal solution, but is extremely slow for high resolutions. |
 
@@ -34,6 +32,18 @@ revolutionary new technology that turns any image into obama
 ~~4. Run `trunk serve --release --open`~~
 
 This version doesn't support web build. But I haven't really touched web stuff.
+
+# Baked animation
+
+The whole morph is simulated once and stored (positions as 16-bit values, with keyframes spaced just wide enough to stay within a memory budget and a Catmull-Rom curve between them). After that:
+
+- playing is only reading the recording, so it is smooth and has no simulation cost;
+- the morph lasts exactly *morph length* seconds, whatever the frame rate;
+- "play transformation" and the morph length slider replay instantly;
+- each direction (normal / reverse) is baked once and kept until the assignments change;
+- exports read the same bake, so a saved video/GIF matches the preview exactly.
+
+While a morph is baking, its first frame stays on screen and a progress bar is shown.
 
 # How it works
 

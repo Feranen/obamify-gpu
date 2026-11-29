@@ -13,6 +13,7 @@ use crate::app::calculate::util::SourceImg;
 use crate::app::calculate::util::fit_dims;
 use crate::app::gif_recorder::CAPTURES_PER_TICK;
 use crate::app::gif_recorder::GifStatus;
+use crate::app::morph_sim::Draw;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::app::gif_recorder::{FileType, GIF_RESOLUTIONS, MAX_COMPRESSION, SizePreset};
 use crate::app::preset::Preset;
@@ -209,8 +210,14 @@ impl App for ObamifyApp {
             self.run_gpu(rs);
 
             if self.gui.animate {
-                // true when `render_seeds` (blended between two physics steps) is what we draw
-                let mut interpolated = false;
+                // Which positions get uploaded this frame. While an export is running and
+                // no new frame was computed, the texture already holds the right ones.
+                let mut draw = if self.gif_recorder.is_recording() && self.gif_recorder.frame_count > 0
+                {
+                    Draw::Idle
+                } else {
+                    Draw::Seeds
+                };
                 if self.gif_recorder.is_recording() {
                     // 1. hand finished GPU readbacks to the encoder
                     if let Err(e) = self.gif_recorder.pump() {
@@ -226,43 +233,25 @@ impl App for ObamifyApp {
                             self.stop_recording_gif(device, &rs.queue);
                         }
                         self.gui.animate = false;
-                    } else if self.gif_recorder.wants_capture() {
-                        // 3. capture the frame just rendered, then advance the sim. Up to
-                        // CAPTURES_PER_TICK frames per UI tick, so an export is not limited to
-                        // one frame per monitor refresh.
+                    } else if self.gif_recorder.wants_capture() && self.ensure_bake(self.reverse) {
+                        // 3. the morph is baked: capture the frame just rendered, then move to
+                        // the position of the next one. Up to CAPTURES_PER_TICK frames per UI
+                        // tick, so an export is not limited to one frame per monitor refresh.
+                        // (While the bake is still running the first frame stays on screen.)
                         let mut captured = 0;
                         loop {
                             match self.get_color_image_data(device, &rs.queue) {
                                 Ok(()) => {
                                     self.gif_recorder.frame_count += 1;
                                     captured += 1;
-                                    // Position for the next frame, blended between two physics
-                                    // steps exactly like the live preview does.
+                                    // The export reads the very same bake the preview plays, so
+                                    // it matches the preview exactly and costs no simulation.
                                     let pos = self
                                         .gif_recorder
                                         .step_position(self.gif_recorder.frame_count);
-                                    let base = pos.floor() as u32;
-                                    let frac = (pos - base as f64) as f32;
-                                    let n = self.seeds.len();
-                                    if self.gif_recorder.prev_seeds.len() != n {
-                                        self.gif_recorder.prev_seeds = self.seeds.clone();
+                                    if self.sample_bake(self.reverse, pos) {
+                                        draw = Draw::Blend;
                                     }
-                                    // afterwards: prev_seeds = step `base`, seeds = step `base + 1`
-                                    while self.sim.steps <= base {
-                                        self.gif_recorder.prev_seeds.copy_from_slice(&self.seeds);
-                                        self.sim.update(&mut self.seeds, self.size);
-                                    }
-                                    if self.render_seeds.len() != n {
-                                        self.render_seeds = self.seeds.clone();
-                                    }
-                                    let prev = &self.gif_recorder.prev_seeds;
-                                    for ((out, p), q) in
-                                        self.render_seeds.iter_mut().zip(prev).zip(&self.seeds)
-                                    {
-                                        out.xy[0] = p.xy[0] + (q.xy[0] - p.xy[0]) * frac;
-                                        out.xy[1] = p.xy[1] + (q.xy[1] - p.xy[1]) * frac;
-                                    }
-                                    interpolated = true;
                                 }
                                 Err(e) => {
                                     self.gif_recorder.status = GifStatus::Error(e.to_string());
@@ -279,19 +268,19 @@ impl App for ObamifyApp {
                         }
                     }
                 } else if matches!(self.gui.mode, GuiMode::Transform) {
-                    // live preview: paced by real time so "morph length" sets the speed
+                    // live preview: plays the baked morph, paced by real time so "morph
+                    // length" is exactly how long it takes
                     let dt = ctx.input(|i| i.unstable_dt);
-                    interpolated = self.advance_morph(dt);
+                    draw = self.advance_morph(dt);
                 } else {
                     self.sim.update(&mut self.seeds, self.size);
                 }
                 // Positions reach the shaders through the seed texture (also what WebGL needs)
-                let shown: &[crate::app::SeedPos] = if interpolated {
-                    &self.render_seeds
-                } else {
-                    &self.seeds
-                };
-                self.update_seed_texture_data(&rs.queue, shown);
+                match draw {
+                    Draw::Idle => {}
+                    Draw::Seeds => self.update_seed_texture_data(&rs.queue, &self.seeds),
+                    Draw::Blend => self.update_seed_texture_data(&rs.queue, &self.render_seeds),
+                }
             }
         }
 
@@ -364,16 +353,26 @@ impl App for ObamifyApp {
 
                         GuiMode::Transform => {
                             ui.horizontal_wrapped(|ui| {
+                                // replays the baked morph: instant, and always the same length
                                 if ui.add(egui::Button::new("play transformation")).clicked() {
                                     self.gui.animate = true;
-                                    self.sim.prepare_play(&mut self.seeds, self.reverse);
+                                    self.restart_morph();
                                 }
+                                // each direction is baked once and kept, so toggling back and
+                                // forth does not simulate again
                                 if ui
                                     .add(egui::Checkbox::new(&mut self.reverse, "reverse"))
                                     .changed()
                                 {
                                     self.gui.animate = true;
-                                    self.reset_sim(device, &rs.queue);
+                                    self.restart_morph();
+                                }
+                                if let Some(p) = self.bake_progress() {
+                                    ui.add(
+                                        egui::ProgressBar::new(p)
+                                            .desired_width(110.0)
+                                            .text(format!("baking {:.0}%", p * 100.0)),
+                                    );
                                 }
                                 // if ui.button("reload").clicked() {
                                 //     self.reset_sim(device, &rs.queue);
@@ -390,12 +389,13 @@ impl App for ObamifyApp {
                             );
                             // Changing the length replays the morph at the new speed, so the
                             // effect is visible in the app right away (not just in saved gifs).
-                            // While dragging it keeps playing live; it restarts on release.
+                            // The bake does not depend on the length, so nothing is simulated
+                            // again. While dragging it keeps playing live; it restarts on release.
                             if morph_slider.drag_stopped()
                                 || (morph_slider.changed() && !morph_slider.dragged())
                             {
                                 self.gui.animate = true;
-                                self.sim.prepare_play(&mut self.seeds, self.reverse);
+                                self.restart_morph();
                             }
                             // native: everything goes through ffmpeg, configured in a pop-up
                             #[cfg(not(target_arch = "wasm32"))]
@@ -1063,6 +1063,9 @@ impl App for ObamifyApp {
                     match self.gif_recorder.status.clone() {
                         GifStatus::Recording => {
                             let (done, total) = self.gif_recorder.progress();
+                            if let Some(p) = self.bake_progress() {
+                                ui.label(format!("baking animation... {:.0}%", p * 100.0));
+                            }
                             ui.label(format!("recording... {done}/{total} frames"));
                             ui.add(
                                 egui::ProgressBar::new(done as f32 / total.max(1) as f32)

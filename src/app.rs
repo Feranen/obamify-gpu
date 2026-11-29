@@ -102,11 +102,10 @@ pub struct ObamifyApp {
 
     // Seeds CPU copy
     seeds: Vec<SeedPos>,
-    // Live playback: the previous physics step and the blended positions that get drawn,
-    // plus the fraction of a step that is left over between two frames.
-    prev_seeds: Vec<SeedPos>,
+    // Baked playback: positions sampled from the baked morph (what gets drawn while playing
+    // or exporting) and where the live preview is in it.
     render_seeds: Vec<SeedPos>,
-    morph_accum: f64,
+    play: morph_sim::Playback,
     colors: Arc<RwLock<Vec<SeedColor>>>,
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -776,9 +775,8 @@ impl ObamifyApp {
             seed_count,
 
             seeds,
-            prev_seeds: Vec::new(),
             render_seeds: Vec::new(),
-            morph_accum: 0.0,
+            play: morph_sim::Playback::new(),
             colors: Arc::new(RwLock::new(colors)),
             #[cfg(not(target_arch = "wasm32"))]
             pixeldata: Arc::new(RwLock::new(

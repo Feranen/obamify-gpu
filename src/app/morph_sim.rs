@@ -1,4 +1,5 @@
-use std::{collections::VecDeque, mem};
+use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::ImageBuffer;
 
@@ -109,30 +110,37 @@ const PERSONAL_SPACE: f32 = 0.95;
 const MAX_VELOCITY: f32 = 6.0;
 const ALIGNMENT_FACTOR: f32 = 0.8;
 
-/// Physics steps in one complete morph. The "morph length" slider decides over how many
-/// real seconds (or gif frames) these steps are spread, so it directly sets the morph speed.
+/// Physics steps in the main part of a morph.
 pub const MORPH_STEPS: u32 = 960;
-/// A few extra steps after `MORPH_STEPS` so stragglers can settle; then the live preview
-/// stops simulating (no CPU use once the morph is done).
+/// A few extra steps after `MORPH_STEPS` so stragglers can settle. Main part + settle are
+/// baked together and the "morph length" slider is the duration of that whole recording.
 pub const MORPH_SETTLE_STEPS: u32 = 240;
+
+/// All physics steps of one baked morph (main part + settle).
+pub const TOTAL_STEPS: u32 = MORPH_STEPS + MORPH_SETTLE_STEPS;
 
 /// Below this many cells, spawning threads costs more than it saves.
 const PARALLEL_MIN_CELLS: usize = 50_000;
 
-/// Live preview (wasm has no clock, so it is limited by step count instead).
+/// Baking is time-sliced over UI frames (wasm has no clock, so it is limited by step count).
 #[cfg(target_arch = "wasm32")]
 const MAX_STEPS_PER_FRAME: u32 = 6;
-/// Native sim time per UI frame: spends more when the lookahead buffer is low, less when full.
+/// Native: seconds of simulation per UI frame while the preview is waiting for the bake to
+/// get ahead of it.
 #[cfg(not(target_arch = "wasm32"))]
-const BUDGET_MAX: f32 = 0.030;
+const BAKE_BUDGET: f32 = 0.030;
+/// Native: seconds of simulation per UI frame while the preview is playing frames that are
+/// already baked (small, so playback keeps its frame rate).
 #[cfg(not(target_arch = "wasm32"))]
-const BUDGET_MIN: f32 = 0.006;
-/// Bake: simulate this many steps ahead (at most) before the preview starts playing...
-const BAKE_MAX_LEAD: usize = 45;
-/// ...for at most this many UI frames.
-const BAKE_MAX_FRAMES: u32 = 12;
-/// Memory for the lookahead snapshots; high resolutions get a shallower buffer.
-const SNAPSHOT_MEM: usize = 48 << 20;
+const BAKE_BUDGET_PLAYING: f32 = 0.008;
+/// Memory a finished bake may use (per direction). High resolutions store fewer keyframes
+/// (a bigger `stride`) and are smoothed with a cubic curve between them.
+#[cfg(not(target_arch = "wasm32"))]
+const BAKE_MEM: usize = 128 << 20;
+#[cfg(target_arch = "wasm32")]
+const BAKE_MEM: usize = 48 << 20;
+/// Allowed keyframe spacings; all divide `TOTAL_STEPS`, so the last keyframe is the last step.
+const STRIDES: [u32; 15] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 16, 20, 24, 25, 30];
 
 #[cfg(not(target_arch = "wasm32"))]
 type Clock = std::time::Instant;
@@ -142,12 +150,23 @@ fn clock() -> Clock {
     #[cfg(not(target_arch = "wasm32"))]
     return std::time::Instant::now();
 }
+/// `waiting`: the preview has caught up with the bake, so it may spend a bigger slice on it.
 #[allow(unused_variables)]
-fn over_budget(c: &Clock, budget: f32, done: u32) -> bool {
+fn over_budget(c: &Clock, waiting: bool, done: u32) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    return c.elapsed().as_secs_f32() > budget;
+    return c.elapsed().as_secs_f32()
+        > if waiting {
+            BAKE_BUDGET
+        } else {
+            BAKE_BUDGET_PLAYING
+        };
     #[cfg(target_arch = "wasm32")]
-    return done >= MAX_STEPS_PER_FRAME;
+    return done
+        >= if waiting {
+            MAX_STEPS_PER_FRAME
+        } else {
+            MAX_STEPS_PER_FRAME / 2
+        };
 }
 
 fn factor_curve(x: f32) -> f32 {
@@ -260,13 +279,11 @@ pub struct Sim {
     items: Vec<Item>,
     acc_out: Vec<[f32; 2]>,
 
-    // Live-preview lookahead: snapshots of upcoming steps; frames[0] is what is on screen.
-    frames: VecDeque<Vec<SeedPos>>,
-    pool: Vec<Vec<SeedPos>>,
-    /// `steps` value the newest snapshot belongs to (detects the sim moving elsewhere)
-    head_steps: u32,
-    baking: bool,
-    bake_frames: u32,
+    /// Finished bakes, one per direction (`[forward, reverse]`). Dropped whenever the
+    /// assignments change, so a bake always matches the sim it came from.
+    pub(crate) bakes: [Option<Baked>; 2],
+    /// Identifies this sim *and* its assignments; changes when either does.
+    pub(crate) stamp: u64,
 }
 
 /// Cell data packed in grid order so neighbour scans read contiguous memory.
@@ -405,19 +422,9 @@ impl Sim {
             grid_cursor: Vec::new(),
             items: Vec::new(),
             acc_out: Vec::new(),
-            frames: VecDeque::new(),
-            pool: Vec::new(),
-            head_steps: u32::MAX,
-            baking: false,
-            bake_frames: 0,
+            bakes: [None, None],
+            stamp: next_stamp(),
         }
-    }
-
-    fn push_snapshot(&mut self, seeds: &[SeedPos]) {
-        let mut v = self.pool.pop().unwrap_or_default();
-        v.clear();
-        v.extend_from_slice(seeds);
-        self.frames.push_back(v);
     }
 
     pub fn name(&self) -> String {
@@ -570,6 +577,9 @@ impl Sim {
     }
 
     pub fn set_assignments(&mut self, assignments: Vec<usize>, canvas: (u32, u32)) {
+        // any bake was made from the old assignments
+        self.bakes = [None, None];
+        self.stamp = next_stamp();
         let width = self.grid().0;
         let pixelsize = canvas.0 as f32 / width as f32;
 
@@ -608,6 +618,34 @@ impl Sim {
             }
             self.switch();
         }
+        // start from rest, so a morph is exactly reproducible (this is what makes a bake valid)
+        for cell in &mut self.cells {
+            cell.velx = 0.0;
+            cell.vely = 0.0;
+            cell.accx = 0.0;
+            cell.accy = 0.0;
+        }
+    }
+
+    /// An independent copy of the sim (same cells, fresh scratch buffers, no bakes). A bake
+    /// runs on its own copy, so it never disturbs this sim or another direction's bake.
+    fn fork(&self) -> Sim {
+        Sim {
+            cells: self.cells.clone(),
+            grid_w: self.grid_w,
+            grid_h: self.grid_h,
+            name: self.name.clone(),
+            reversed: self.reversed,
+            steps: 0,
+            threads: self.threads,
+            bucket: Vec::new(),
+            grid_start: Vec::new(),
+            grid_cursor: Vec::new(),
+            items: Vec::new(),
+            acc_out: Vec::new(),
+            bakes: [None, None],
+            stamp: self.stamp,
+        }
     }
 }
 
@@ -619,100 +657,411 @@ impl Sim {
 //         .into_owned()
 // }
 
-// ---------------------------------------------------------------- live playback pacing
+// ---------------------------------------------------------------- baked animation
+
+static STAMP: AtomicU64 = AtomicU64::new(1);
+fn next_stamp() -> u64 {
+    STAMP.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Smallest keyframe spacing whose bake fits in `BAKE_MEM`.
+fn choose_stride(n: usize) -> u32 {
+    for s in STRIDES {
+        let keys = (TOTAL_STEPS / s + 1) as usize;
+        if keys * n.max(1) * 4 <= BAKE_MEM {
+            return s;
+        }
+    }
+    *STRIDES.last().unwrap()
+}
+
+/// Positions are stored as u16 over this range (the canvas plus a generous margin).
+fn quant_range(canvas: (u32, u32)) -> ((f32, f32), (f32, f32)) {
+    let (w, h) = (canvas.0 as f32, canvas.1 as f32);
+    ((-0.25 * w, -0.25 * h), (1.5 * w, 1.5 * h))
+}
+
+/// A finished, immutable recording of the whole morph. Playing it back (or exporting it) is
+/// just reading and interpolating, so it costs no simulation and always looks the same.
+pub struct Baked {
+    canvas: (u32, u32),
+    n: usize,
+    stride: u32,
+    nkeys: usize,
+    lo: (f32, f32),
+    span: (f32, f32),
+    /// key-major: `keys[(k * n + i) * 2 ..][..2]` is cell `i` at physics step `k * stride`
+    keys: Vec<u16>,
+}
+
+impl Baked {
+    fn matches(&self, canvas: (u32, u32), n: usize) -> bool {
+        self.canvas == canvas && self.n == n
+    }
+
+    /// Keyframes recorded so far (all of them once the bake is finished).
+    fn ready(&self) -> usize {
+        self.keys.len() / (self.n * 2).max(1)
+    }
+
+    /// The furthest physics step that can be sampled from what is recorded so far. The cubic
+    /// curve needs the key after the next one, so this stays one key short of the end until
+    /// the bake is done; that way a frame looks the same whether it is played while baking or
+    /// after.
+    fn playable_step(&self) -> f64 {
+        let ready = self.ready();
+        if ready >= self.nkeys {
+            TOTAL_STEPS as f64
+        } else {
+            (ready as f64 - 2.0).max(0.0) * self.stride as f64
+        }
+    }
+
+    /// Writes the cell positions at fractional physics step `step` (0..=TOTAL_STEPS) into
+    /// `out`. Between keyframes it follows a Catmull-Rom curve, so motion stays smooth even
+    /// when the keyframes are several steps apart.
+    pub fn sample(&self, step: f64, out: &mut [SeedPos]) {
+        let n = self.n;
+        if out.len() != n || self.nkeys == 0 {
+            return;
+        }
+        let u = (step / self.stride as f64).clamp(0.0, (self.nkeys - 1) as f64);
+        let k1 = (u.floor() as usize).min(self.nkeys - 1);
+        let t = (u - k1 as f64) as f32;
+        let row = |k: usize| &self.keys[k * n * 2..(k + 1) * n * 2];
+        let (sx, sy) = (self.span.0 / 65535.0, self.span.1 / 65535.0);
+        let (lx, ly) = self.lo;
+
+        if t <= 0.0 || k1 + 1 >= self.nkeys {
+            let r = row(k1);
+            for (i, o) in out.iter_mut().enumerate() {
+                o.xy[0] = r[2 * i] as f32 * sx + lx;
+                o.xy[1] = r[2 * i + 1] as f32 * sy + ly;
+            }
+            return;
+        }
+
+        let k0 = k1.saturating_sub(1);
+        let k2 = k1 + 1;
+        let k3 = (k1 + 2).min(self.nkeys - 1);
+        let (r0, r1, r2, r3) = (row(k0), row(k1), row(k2), row(k3));
+        let t2 = t * t;
+        let t3 = t2 * t;
+        let w0 = 0.5 * (-t3 + 2.0 * t2 - t);
+        let w1 = 0.5 * (3.0 * t3 - 5.0 * t2 + 2.0);
+        let w2 = 0.5 * (-3.0 * t3 + 4.0 * t2 + t);
+        let w3 = 0.5 * (t3 - t2);
+        for (i, o) in out.iter_mut().enumerate() {
+            let j = 2 * i;
+            let x = w0 * r0[j] as f32 + w1 * r1[j] as f32 + w2 * r2[j] as f32 + w3 * r3[j] as f32;
+            let y = w0 * r0[j + 1] as f32
+                + w1 * r1[j + 1] as f32
+                + w2 * r2[j + 1] as f32
+                + w3 * r3[j + 1] as f32;
+            o.xy[0] = x * sx + lx;
+            o.xy[1] = y * sy + ly;
+        }
+    }
+}
+
+/// A bake in progress. It owns a private copy of the sim, so it can be paused and resumed at
+/// any time (the simulation runs a few steps per UI frame) and several can exist at once, one
+/// per direction. What it has recorded so far can already be played.
+pub struct BakeJob {
+    stamp: u64,
+    /// positions of the very first frame
+    start: Vec<SeedPos>,
+    /// the job's own sim and cell positions (what is stepped)
+    sim: Sim,
+    work: Vec<SeedPos>,
+    /// the keyframes recorded so far: a prefix of the finished bake
+    baked: Baked,
+}
+
+impl BakeJob {
+    /// `template` only provides the cell count: every position is overwritten.
+    fn new(sim: &Sim, reverse: bool, canvas: (u32, u32), template: &[SeedPos]) -> Self {
+        let n = sim.cells.len();
+        let mut sim_copy = sim.fork();
+        let mut work = template.to_vec();
+        work.truncate(n);
+        sim_copy.prepare_play(&mut work, reverse);
+
+        let stride = choose_stride(n);
+        let nkeys = (TOTAL_STEPS / stride + 1) as usize;
+        let (lo, span) = quant_range(canvas);
+        let mut job = BakeJob {
+            stamp: sim.stamp,
+            start: work.clone(),
+            sim: sim_copy,
+            work,
+            baked: Baked {
+                canvas,
+                n,
+                stride,
+                nkeys,
+                lo,
+                span,
+                keys: Vec::with_capacity(nkeys * n * 2),
+            },
+        };
+        job.push_key();
+        job
+    }
+
+    fn push_key(&mut self) {
+        let (lx, ly) = self.baked.lo;
+        let (ix, iy) = (1.0 / self.baked.span.0, 1.0 / self.baked.span.1);
+        for p in &self.work {
+            let qx = (((p.xy[0] - lx) * ix).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            let qy = (((p.xy[1] - ly) * iy).clamp(0.0, 1.0) * 65535.0 + 0.5) as u16;
+            self.baked.keys.push(qx);
+            self.baked.keys.push(qy);
+        }
+    }
+
+    /// Simulates for up to a slice of time (native) or a handful of steps (wasm).
+    /// Returns true once every step is done.
+    fn advance(&mut self, waiting: bool) -> bool {
+        let c = clock();
+        let mut done = 0u32;
+        while self.sim.steps < TOTAL_STEPS {
+            if done > 0 && over_budget(&c, waiting, done) {
+                break;
+            }
+            self.sim.update(&mut self.work, self.baked.canvas);
+            done += 1;
+            if self.sim.steps % self.baked.stride == 0 {
+                self.push_key();
+            }
+        }
+        self.sim.steps >= TOTAL_STEPS
+    }
+
+    /// 0..1
+    pub fn progress(&self) -> f32 {
+        let done = self.baked.ready().saturating_sub(1) as f32;
+        (done / (self.baked.nkeys.max(2) - 1) as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// What `advance_morph` wants drawn this frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Draw {
+    /// nothing changed since the last upload
+    Idle,
+    /// `seeds`
+    Seeds,
+    /// `render_seeds`
+    Blend,
+}
+
+/// Where the live preview is in the baked animation.
+pub struct Playback {
+    stamp: u64,
+    reverse: bool,
+    restart: bool,
+    /// false on the first frame of a run, which does not advance the clock
+    started: bool,
+    idle: bool,
+    /// seconds of the animation shown so far
+    elapsed: f64,
+    /// Bakes in progress, one per direction. Switching direction pauses one and resumes the
+    /// other: nothing is thrown away until it is finished or the morph itself changes.
+    jobs: [Option<BakeJob>; 2],
+}
+
+impl Playback {
+    pub fn new() -> Self {
+        Self {
+            stamp: u64::MAX,
+            reverse: false,
+            restart: true,
+            started: false,
+            idle: false,
+            elapsed: 0.0,
+            jobs: [None, None],
+        }
+    }
+}
 
 impl ObamifyApp {
-    /// Advances the live preview by `dt` seconds of real time.
-    ///
-    /// The sim runs *ahead* of what is shown and stores snapshots in a small buffer; playback
-    /// consumes them at `MORPH_STEPS / morph_secs` steps per second, interpolating between
-    /// two snapshots. A new morph is first "baked" for a few steps so playback starts with a
-    /// cushion. The sim's time budget adapts to how full the buffer is, so the morph keeps its
-    /// chosen length as long as the machine can sustain it. Nothing runs once the buffer is
-    /// full or the morph has finished.
-    ///
-    /// Returns true when `render_seeds` holds the positions to draw instead of `seeds`.
-    pub(crate) fn advance_morph(&mut self, dt: f32) -> bool {
+    /// "play transformation": replays from the start. If the morph is already baked this is
+    /// instant and always takes exactly `morph_secs`.
+    pub(crate) fn restart_morph(&mut self) {
+        self.play.restart = true;
+    }
+
+    /// Progress (0..1) of the bake in progress in the current direction, if any.
+    pub(crate) fn bake_progress(&self) -> Option<f32> {
+        self.play.jobs[self.reverse as usize]
+            .as_ref()
+            .map(|j| j.progress())
+    }
+
+    /// Runs a slice of the bake in direction `reverse` (starting or resuming it) unless it is
+    /// already finished. Returns true once the whole bake is ready.
+    fn pump_bake(&mut self, reverse: bool, waiting: bool) -> bool {
+        let canvas = self.size;
+        let n = self.sim.cells.len();
+        if n == 0 || self.seeds.len() != n {
+            return false;
+        }
+        let di = reverse as usize;
+        if let Some(b) = &self.sim.bakes[di] {
+            if b.matches(canvas, n) {
+                return true;
+            }
+            self.sim.bakes[di] = None;
+        }
+
+        // drop paused jobs that belong to another morph or canvas size
+        let stamp = self.sim.stamp;
+        for slot in self.play.jobs.iter_mut() {
+            if slot
+                .as_ref()
+                .is_some_and(|j| j.stamp != stamp || j.baked.canvas != canvas || j.baked.n != n)
+            {
+                *slot = None;
+            }
+        }
+
+        if self.play.jobs[di].is_none() {
+            self.play.jobs[di] = Some(BakeJob::new(&self.sim, reverse, canvas, &self.seeds));
+        }
+        let finished = self.play.jobs[di].as_mut().unwrap().advance(waiting);
+        if finished {
+            let job = self.play.jobs[di].take().unwrap();
+            self.sim.bakes[di] = Some(job.baked);
+        }
+        finished
+    }
+
+    /// Makes sure the morph in direction `reverse` is fully baked (used by exports, which need
+    /// every frame). Runs a slice of the bake when it is not; returns true once it is ready.
+    pub(crate) fn ensure_bake(&mut self, reverse: bool) -> bool {
+        if self.pump_bake(reverse, true) {
+            return true;
+        }
+        // while baking, the first frame stays on screen
+        if let Some(j) = &self.play.jobs[reverse as usize] {
+            if j.start.len() == self.seeds.len() {
+                self.seeds.copy_from_slice(&j.start);
+            }
+        }
+        false
+    }
+
+    /// How far the morph in direction `reverse` can be played right now: the furthest
+    /// physics step, and whether that is the whole morph.
+    fn playable(&self, reverse: bool) -> (f64, bool) {
+        let di = reverse as usize;
+        if let Some(b) = &self.sim.bakes[di] {
+            if b.matches(self.size, self.sim.cells.len()) {
+                return (TOTAL_STEPS as f64, true);
+            }
+        }
+        match &self.play.jobs[di] {
+            Some(j) => (j.baked.playable_step(), false),
+            None => (0.0, false),
+        }
+    }
+
+    /// Positions at physics step `step` of the finished bake (for exports).
+    /// Returns false if there is no bake for this direction.
+    pub(crate) fn sample_bake(&mut self, reverse: bool, step: f64) -> bool {
         let n = self.seeds.len();
         if self.render_seeds.len() != n {
             self.render_seeds = self.seeds.clone();
         }
-        let end = MORPH_STEPS + MORPH_SETTLE_STEPS;
-        let cap = (SNAPSHOT_MEM / (n.max(1) * 8)).clamp(2, 90);
-        let sim = &mut self.sim;
-
-        // (Re)start the lookahead whenever the sim was stepped somewhere else or restarted.
-        if sim.head_steps != sim.steps || sim.frames.front().map_or(true, |f| f.len() != n) {
-            while let Some(f) = sim.frames.pop_front() {
-                sim.pool.push(f);
+        match &self.sim.bakes[reverse as usize] {
+            Some(b) if b.n == n => {
+                b.sample(step, &mut self.render_seeds);
+                true
             }
-            sim.push_snapshot(&self.seeds);
-            sim.head_steps = sim.steps;
-            sim.baking = sim.steps == 0;
-            sim.bake_frames = 0;
-            self.morph_accum = 0.0;
+            _ => false,
         }
+    }
 
-        // 1. playback
-        if !sim.baking {
-            let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
-            self.morph_accum += (dt as f64).clamp(0.0, 0.1) * (MORPH_STEPS as f64 / secs);
-            while self.morph_accum >= 1.0 && sim.frames.len() >= 2 {
-                let f = sim.frames.pop_front().unwrap();
-                sim.pool.push(f);
-                self.morph_accum -= 1.0;
-            }
-            if sim.frames.len() < 2 {
-                self.morph_accum = 0.0; // buffer ran dry: wait for the sim
+    /// Like `sample_bake`, but also reads a bake that is still running (up to `playable`).
+    fn sample_playing(&mut self, reverse: bool, step: f64) -> bool {
+        let n = self.seeds.len();
+        if self.render_seeds.len() != n {
+            self.render_seeds = self.seeds.clone();
+        }
+        let di = reverse as usize;
+        if let Some(b) = &self.sim.bakes[di] {
+            if b.n == n {
+                b.sample(step, &mut self.render_seeds);
+                return true;
             }
         }
+        if let Some(j) = &self.play.jobs[di] {
+            if j.baked.n == n {
+                j.baked.sample(step, &mut self.render_seeds);
+                return true;
+            }
+        }
+        false
+    }
 
-        // 2. simulate ahead
-        #[cfg(not(target_arch = "wasm32"))]
-        let budget = if sim.baking {
-            0.040
+    /// Advances the live preview by `dt` seconds of real time.
+    ///
+    /// The whole morph is simulated once, a slice per frame, and then only played back: the
+    /// position on screen is `elapsed / morph_secs` through the recording, so the morph lasts
+    /// exactly `morph_secs` every time, whatever the frame rate, and replaying costs nothing.
+    ///
+    /// Playback does not wait for the bake to finish: it starts as soon as the first frames
+    /// exist and simply never runs ahead of what is recorded (it slows to the bake's pace if
+    /// the bake is the slower of the two). Switching direction mid-bake keeps the progress of
+    /// both directions.
+    pub(crate) fn advance_morph(&mut self, dt: f32) -> Draw {
+        let reverse = self.reverse;
+        if self.play.restart || self.play.stamp != self.sim.stamp || self.play.reverse != reverse {
+            self.play.restart = false;
+            self.play.stamp = self.sim.stamp;
+            self.play.reverse = reverse;
+            self.play.started = false;
+            self.play.idle = false;
+            self.play.elapsed = 0.0;
+        }
+        if self.play.idle {
+            return Draw::Idle;
+        }
+
+        let total = TOTAL_STEPS as f64;
+        let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
+        let dt = dt.max(0.0) as f64;
+
+        // Bake some more. When playback is about to run out of recorded frames the bake gets
+        // the bigger time slice; while it is comfortably ahead the slice stays small.
+        let (reach, complete) = self.playable(reverse);
+        if !complete {
+            let waiting = self.play.elapsed + 2.0 * dt >= reach / total * secs;
+            self.pump_bake(reverse, waiting);
+        }
+        let (reach, complete) = self.playable(reverse);
+
+        if self.play.started {
+            // never run ahead of the recording
+            let limit = reach / total * secs;
+            self.play.elapsed = (self.play.elapsed + dt).min(limit);
         } else {
-            let health = sim.frames.len() as f32 / cap as f32;
-            BUDGET_MAX - (BUDGET_MAX - BUDGET_MIN) * health
-        };
-        #[cfg(target_arch = "wasm32")]
-        let budget = 0.0;
-        let c = clock();
-        let mut done = 0u32;
-        while sim.frames.len() < cap && sim.steps < end {
-            if done > 0 && over_budget(&c, budget, done) {
-                break;
-            }
-            sim.update(&mut self.seeds, self.size);
-            sim.push_snapshot(&self.seeds);
-            done += 1;
-        }
-        sim.head_steps = sim.steps;
-
-        if sim.baking {
-            sim.bake_frames += 1;
-            let lead = (cap / 2).clamp(1, BAKE_MAX_LEAD);
-            if sim.frames.len() > lead || sim.steps >= end || sim.bake_frames >= BAKE_MAX_FRAMES {
-                sim.baking = false;
-            }
+            // first frame of this run is exactly the start
+            self.play.started = true;
+            self.play.elapsed = 0.0;
         }
 
-        // 3. picture
-        if sim.steps >= end && sim.frames.len() < 2 {
-            self.morph_accum = 0.0;
-            return false; // finished: `seeds` is the final state
+        let t = (self.play.elapsed / secs).clamp(0.0, 1.0);
+        let step = (t * total).min(reach);
+        if !self.sample_playing(reverse, step) {
+            return Draw::Seeds;
         }
-        let a = self.morph_accum as f32;
-        let f0 = &sim.frames[0];
-        match sim.frames.get(1) {
-            Some(f1) if a > 0.0 => {
-                for ((out, p), q) in self.render_seeds.iter_mut().zip(f0).zip(f1) {
-                    out.xy[0] = p.xy[0] + (q.xy[0] - p.xy[0]) * a;
-                    out.xy[1] = p.xy[1] + (q.xy[1] - p.xy[1]) * a;
-                }
-            }
-            _ => self.render_seeds.copy_from_slice(f0),
+        if complete && t >= 1.0 {
+            // finished: keep the end state, then stop uploading
+            self.seeds.copy_from_slice(&self.render_seeds);
+            self.play.idle = true;
         }
-        true
+        Draw::Blend
     }
 }

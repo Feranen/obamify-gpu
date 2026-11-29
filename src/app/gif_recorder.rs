@@ -13,10 +13,7 @@ use color_quant::NeuQuant;
 use crate::app::SeedColor;
 use crate::{
     ObamifyApp,
-    app::{
-        SeedPos,
-        morph_sim::{MORPH_SETTLE_STEPS, MORPH_STEPS},
-    },
+    app::morph_sim::TOTAL_STEPS,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -487,8 +484,6 @@ pub struct GifRecorder {
     /// Longest side of the export. Defaults to the app's own canvas resolution, so the export is
     /// pixel-for-pixel what the preview renders.
     pub resolution: u32,
-    /// Positions one physics step before `seeds`, for blending between steps like the preview
-    pub prev_seeds: Vec<SeedPos>,
     written: u32, // frames handed to the encoder
     inflight: VecDeque<InFlight>,
     /// Readback buffers that can be reused (allocating a fresh 16 MB buffer per frame is slow)
@@ -543,7 +538,6 @@ impl GifRecorder {
             size: (crate::app::DEFAULT_RESOLUTION, crate::app::DEFAULT_RESOLUTION),
             frame_count: 0,
             resolution: crate::app::DEFAULT_RESOLUTION,
-            prev_seeds: Vec::new(),
             written: 0,
             inflight: VecDeque::new(),
             pool: Vec::new(),
@@ -585,9 +579,6 @@ impl GifRecorder {
         self.status.not_recording()
     }
 
-    /// Total physics steps an export covers: exactly what the live preview plays.
-    const TOTAL_STEPS: u32 = MORPH_STEPS + MORPH_SETTLE_STEPS;
-
     /// Frames per second of the export.
     pub fn fps(&self) -> f64 {
         #[cfg(not(target_arch = "wasm32"))]
@@ -601,17 +592,16 @@ impl GifRecorder {
         }
     }
 
-    /// The export lasts as long as the preview does: `morph_secs` per `MORPH_STEPS` steps, plus
-    /// the settle steps at the same speed.
+    /// The export lasts exactly `morph_secs`, the same as the baked preview.
     pub fn target_frames(&self) -> u32 {
-        let secs = self.morph_secs.max(0.05) as f64 * Self::TOTAL_STEPS as f64 / MORPH_STEPS as f64;
-        ((secs * self.fps()).round() as u32).max(2)
+        ((self.morph_secs.max(0.05) as f64 * self.fps()).round() as u32).max(2)
     }
 
-    /// Fractional physics step shown by export frame `frame` (same pacing as the live preview).
+    /// Fractional physics step of the baked morph shown by export frame `frame`: frame `f`
+    /// is at time `f / fps`, and the preview shows that same moment at the same time.
     pub fn step_position(&self, frame: u32) -> f64 {
-        let steps_per_frame = MORPH_STEPS as f64 / (self.morph_secs.max(0.05) as f64 * self.fps());
-        (frame as f64 * steps_per_frame).min(Self::TOTAL_STEPS as f64)
+        let t = frame as f64 / self.fps() / self.morph_secs.max(0.05) as f64;
+        t.clamp(0.0, 1.0) * TOTAL_STEPS as f64
     }
 
     /// (frames written, frames wanted) for the progress text
@@ -815,7 +805,6 @@ impl GifRecorder {
         self.pending = None;
         self.frame_count = 0;
         self.written = 0;
-        self.prev_seeds.clear();
         self.inflight.clear();
         self.pool.clear(); // the size may have changed
         self.status = GifStatus::Recording;
@@ -903,7 +892,6 @@ impl GifRecorder {
 
         self.frame_count = 0;
         self.written = 0;
-        self.prev_seeds.clear();
         self.inflight.clear();
         self.status = GifStatus::Recording;
         Ok(())
@@ -948,7 +936,6 @@ impl GifRecorder {
         self.status = GifStatus::None;
         self.frame_count = 0;
         self.written = 0;
-        self.prev_seeds.clear();
         self.inflight.clear();
         self.pool.clear();
         #[cfg(not(target_arch = "wasm32"))]
