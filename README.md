@@ -16,6 +16,7 @@ revolutionary new technology that turns any image into obama
 | Setting               | Description                                                                                     |
 |-----------------------|-------------------------------------------------------------------------------------------------|
 | resolution            | How many cells the images will be divided into. Higher resolution will capture more high frequency details. |
+| morph lenght          | Target morph length. In the app, it could take more time. The exported video/GIF will have a morph time as specified. |
 | proximity importance  | How much the algorithm changes the original image to make it look like the target image. Increase this if you want a more subtle transformation. |
 | algorithm             | The algorithm used to calculate the assignment of each pixel. Optimal will find the mathematically optimal solution, but is extremely slow for high resolutions. |
 
@@ -26,11 +27,13 @@ revolutionary new technology that turns any image into obama
 2. Unpack ffmpeg to /FFmpeg/
 3. Run `cargo run --release` in the project folder
 
-#### Running the web version locally
-1. Install [Rust](https://www.rust-lang.org/tools/install)
-2. Install the required target with `rustup target add wasm32-unknown-unknown`
-3. Install Trunk with `cargo install --locked trunk`
-4. Run `trunk serve --release --open`
+~~#### Running the web version locally~~
+~~1. Install [Rust](https://www.rust-lang.org/tools/install)~~
+~~2. Install the required target with `rustup target add wasm32-unknown-unknown`~~
+~~3. Install Trunk with `cargo install --locked trunk`~~
+~~4. Run `trunk serve --release --open`~~
+
+This version doesn't support web build. But I haven't really touched web stuff.
 
 # How it works
 

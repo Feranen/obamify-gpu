@@ -1,10 +1,10 @@
 [package]
-name = "obamify"
-version = "0.3.0"
-authors = ["Spu7Nix"]
+name = "obamify_gpu"
+version = "0.2.0"
+authors = ["Spu7Nix", "Feranen"]
 edition = "2024"
 include = ["LICENSE-MIT", "**/*.rs", "Cargo.toml"]
-rust-version = "1.85"
+rust-version = "1.100.1"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -68,6 +68,8 @@ wgpu = { version = "25.0", features = ["webgl"] }
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = true
+panic = "abort"
 
 # Optimize all dependencies even in debug builds:
 [profile.dev.package."*"]

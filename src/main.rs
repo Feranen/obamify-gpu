@@ -18,9 +18,9 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "obamify",
+        "obamify_gpu",
         native_options,
-        Box::new(|cc| Ok(Box::new(obamify::ObamifyApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(obamify_gpu::ObamifyApp::new(cc)))),
     )
 }
 
@@ -79,7 +79,7 @@ fn start_app() {
             .start(
                 canvas,
                 web_options,
-                Box::new(|cc| Ok(Box::new(obamify::ObamifyApp::new(cc)))),
+                Box::new(|cc| Ok(Box::new(obamify_gpu::ObamifyApp::new(cc)))),
             )
             .await;
 
@@ -119,7 +119,7 @@ pub fn main() {
         .dyn_ref::<web_sys::DedicatedWorkerGlobalScope>()
         .is_some()
     {
-        obamify::worker_entry(); // <- your existing function that sets onmessage, etc.
+        obamify_gpu::worker_entry(); // <- your existing function that sets onmessage, etc.
         return;
     }
 

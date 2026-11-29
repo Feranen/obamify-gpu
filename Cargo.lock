@@ -2370,8 +2370,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "obamify"
-version = "0.3.0"
+name = "obamify_gpu"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "color_quant",
