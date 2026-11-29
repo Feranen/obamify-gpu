@@ -21,9 +21,11 @@ pub fn init_image(canvas: (u32, u32), source: Preset) -> (u32, Vec<SeedPos>, Vec
     )
     .unwrap();
     let assignments = source.assignments;
+    let assign_hash = hash_assignments(&assignments);
 
     let (seeds, colors, seeds_n) = init_colors(canvas, imgpath);
     let mut sim = Sim::new(source.inner.name);
+    sim.assign_hash = assign_hash;
     sim.set_grid(grid_w, grid_h);
     sim.cells = vec![CellBody::new(0.0, 0.0, 0.0, 0.0, 0.0); seeds_n];
 
@@ -284,6 +286,9 @@ pub struct Sim {
     pub(crate) bakes: [Option<Baked>; 2],
     /// Identifies this sim *and* its assignments; changes when either does.
     pub(crate) stamp: u64,
+    /// Fingerprint of the assignments (0 = unknown). Unlike `stamp` it is the same for two
+    /// sims of the same image at different canvas sizes, so a bake can be carried over.
+    assign_hash: u64,
 }
 
 /// Cell data packed in grid order so neighbour scans read contiguous memory.
@@ -424,6 +429,7 @@ impl Sim {
             acc_out: Vec::new(),
             bakes: [None, None],
             stamp: next_stamp(),
+            assign_hash: 0,
         }
     }
 
@@ -580,6 +586,7 @@ impl Sim {
         // any bake was made from the old assignments
         self.bakes = [None, None];
         self.stamp = next_stamp();
+        self.assign_hash = hash_assignments(&assignments);
         let width = self.grid().0;
         let pixelsize = canvas.0 as f32 / width as f32;
 
@@ -627,6 +634,22 @@ impl Sim {
         }
     }
 
+    /// Takes over the finished bakes of `old` when this sim is the same morph (same image and
+    /// assignments), only at another canvas size: a bake is scaled to whatever canvas it is
+    /// played on, so it never has to be redone. Used when the canvas is resized (exports) or
+    /// the sim is reset.
+    pub(crate) fn adopt_bakes_from(&mut self, old: &mut Sim) {
+        if self.assign_hash != 0
+            && self.assign_hash == old.assign_hash
+            && self.name == old.name
+            && self.grid_w == old.grid_w
+            && self.grid_h == old.grid_h
+            && self.cells.len() == old.cells.len()
+        {
+            self.bakes = std::mem::take(&mut old.bakes);
+        }
+    }
+
     /// An independent copy of the sim (same cells, fresh scratch buffers, no bakes). A bake
     /// runs on its own copy, so it never disturbs this sim or another direction's bake.
     fn fork(&self) -> Sim {
@@ -645,6 +668,7 @@ impl Sim {
             acc_out: Vec::new(),
             bakes: [None, None],
             stamp: self.stamp,
+            assign_hash: self.assign_hash,
         }
     }
 }
@@ -658,6 +682,16 @@ impl Sim {
 // }
 
 // ---------------------------------------------------------------- baked animation
+
+fn hash_assignments(a: &[usize]) -> u64 {
+    // FNV-1a; never 0 (0 means "unknown")
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &x in a {
+        h ^= x as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h | 1
+}
 
 static STAMP: AtomicU64 = AtomicU64::new(1);
 fn next_stamp() -> u64 {
@@ -695,8 +729,15 @@ pub struct Baked {
 }
 
 impl Baked {
+    /// A bake can be played on any canvas with the same shape as the one it was made on:
+    /// positions are just scaled (see `sample`).
     fn matches(&self, canvas: (u32, u32), n: usize) -> bool {
-        self.canvas == canvas && self.n == n
+        if self.n != n || canvas.0 == 0 || canvas.1 == 0 {
+            return false;
+        }
+        let a = self.canvas.0 as f64 / self.canvas.1 as f64;
+        let b = canvas.0 as f64 / canvas.1 as f64;
+        ((a - b) / a).abs() < 0.02
     }
 
     /// Keyframes recorded so far (all of them once the bake is finished).
@@ -720,7 +761,8 @@ impl Baked {
     /// Writes the cell positions at fractional physics step `step` (0..=TOTAL_STEPS) into
     /// `out`. Between keyframes it follows a Catmull-Rom curve, so motion stays smooth even
     /// when the keyframes are several steps apart.
-    pub fn sample(&self, step: f64, out: &mut [SeedPos]) {
+    /// Positions at physics step `step`, in pixels of a `canvas`-sized canvas.
+    pub fn sample(&self, step: f64, canvas: (u32, u32), out: &mut [SeedPos]) {
         let n = self.n;
         if out.len() != n || self.nkeys == 0 {
             return;
@@ -729,8 +771,12 @@ impl Baked {
         let k1 = (u.floor() as usize).min(self.nkeys - 1);
         let t = (u - k1 as f64) as f32;
         let row = |k: usize| &self.keys[k * n * 2..(k + 1) * n * 2];
-        let (sx, sy) = (self.span.0 / 65535.0, self.span.1 / 65535.0);
-        let (lx, ly) = self.lo;
+        let (kx, ky) = (
+            canvas.0 as f32 / self.canvas.0 as f32,
+            canvas.1 as f32 / self.canvas.1 as f32,
+        );
+        let (sx, sy) = (self.span.0 / 65535.0 * kx, self.span.1 / 65535.0 * ky);
+        let (lx, ly) = (self.lo.0 * kx, self.lo.1 * ky);
 
         if t <= 0.0 || k1 + 1 >= self.nkeys {
             let r = row(k1);
@@ -976,7 +1022,7 @@ impl ObamifyApp {
         }
         match &self.sim.bakes[reverse as usize] {
             Some(b) if b.n == n => {
-                b.sample(step, &mut self.render_seeds);
+                b.sample(step, self.size, &mut self.render_seeds);
                 true
             }
             _ => false,
@@ -992,13 +1038,13 @@ impl ObamifyApp {
         let di = reverse as usize;
         if let Some(b) = &self.sim.bakes[di] {
             if b.n == n {
-                b.sample(step, &mut self.render_seeds);
+                b.sample(step, self.size, &mut self.render_seeds);
                 return true;
             }
         }
         if let Some(j) = &self.play.jobs[di] {
             if j.baked.n == n {
-                j.baked.sample(step, &mut self.render_seeds);
+                j.baked.sample(step, j.baked.canvas, &mut self.render_seeds);
                 return true;
             }
         }

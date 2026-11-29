@@ -1,9 +1,9 @@
 [package]
 name = "obamify_gpu"
-version = "0.2.0"
+version = "0.2.1"
 authors = ["Spu7Nix", "Feranen"]
 edition = "2024"
-include = ["LICENSE-MIT", "**/*.rs", "Cargo.toml"]
+include = ["LICENSE", "**/*.rs", "Cargo.toml"]
 rust-version = "1.100.1"
 
 [package.metadata.docs.rs]
