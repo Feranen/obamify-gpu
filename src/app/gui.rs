@@ -61,6 +61,9 @@ pub(crate) struct GuiState {
     error_message: Option<String>,
 
     has_obamified_once: bool,
+
+    /// is the "morph options" window open?
+    morph_options_open: bool,
 }
 
 impl GuiState {
@@ -88,6 +91,7 @@ impl GuiState {
             current_preset,
             error_message: None,
             has_obamified_once,
+            morph_options_open: false,
         }
     }
 
@@ -142,6 +146,7 @@ impl App for ObamifyApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "presets", &self.gui.presets);
         eframe::set_value(storage, "has_obamified_once", &self.gui.has_obamified_once);
+        eframe::set_value(storage, "morph_options", &self.gif_recorder.options);
     }
     fn update(&mut self, ctx: &egui::Context, frame: &mut Frame) {
         let Some(rs) = frame.wgpu_render_state() else {
@@ -381,21 +386,13 @@ impl App for ObamifyApp {
                             });
                             ui.separator();
 
-                            let morph_slider = ui.add(
-                                egui::Slider::new(&mut self.gif_recorder.morph_secs, 1.0..=60.0)
-                                    .logarithmic(true)
-                                    .text("morph length")
-                                    .suffix(" s"),
-                            );
-                            // Changing the length replays the morph at the new speed, so the
-                            // effect is visible in the app right away (not just in saved gifs).
-                            // The bake does not depend on the length, so nothing is simulated
-                            // again. While dragging it keeps playing live; it restarts on release.
-                            if morph_slider.drag_stopped()
-                                || (morph_slider.changed() && !morph_slider.dragged())
+                            // morph length, easing and the waits before / after the morph
+                            if ui
+                                .button("morph options")
+                                .on_hover_text("morph length, easing, delay before and delay after")
+                                .clicked()
                             {
-                                self.gui.animate = true;
-                                self.restart_morph();
+                                self.gui.morph_options_open = !self.gui.morph_options_open;
                             }
                             // native: everything goes through ffmpeg, configured in a pop-up
                             #[cfg(not(target_arch = "wasm32"))]
@@ -634,6 +631,35 @@ impl App for ObamifyApp {
                 },
             );
         });
+        if self.gui.morph_options_open && matches!(self.gui.mode, GuiMode::Transform) {
+            let mut open = true;
+            let mut replay = false;
+            let playhead = Some(self.playhead_secs());
+            let editable = self.gif_recorder.not_recording();
+            Window::new("morph options")
+                .open(&mut open)
+                .resizable(false)
+                .default_width(300.0)
+                .anchor(egui::Align2::RIGHT_TOP, [-8.0, 48.0])
+                .show(ctx, |ui| {
+                    // the timing is fixed while an export is running
+                    ui.add_enabled_ui(editable, |ui| {
+                        replay = crate::app::morph_options::ui(
+                            ui,
+                            &mut self.gif_recorder.options,
+                            &mut self.gif_recorder.morph_secs,
+                            playhead,
+                        )
+                        .replay;
+                    });
+                });
+            self.gui.morph_options_open = open;
+            // the new timing plays right away, so its effect is visible in the app
+            if replay && editable {
+                self.gui.animate = true;
+                self.restart_morph();
+            }
+        }
         if self.gui.configuring_generation.is_some() {
             Window::new("obamification settings")
                 .max_width(screen_width.min(400.0) * 0.8)

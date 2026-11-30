@@ -1,6 +1,7 @@
 mod calculate;
 mod gif_recorder;
 mod gui;
+mod morph_options;
 mod morph_sim;
 mod preset;
 
@@ -819,7 +820,16 @@ impl ObamifyApp {
             progress_tx,
             #[cfg(not(target_arch = "wasm32"))]
             progress_rx,
-            gif_recorder: gif_recorder::GifRecorder::new(),
+            gif_recorder: {
+                let mut rec = gif_recorder::GifRecorder::new();
+                if let Some(opts) = cc
+                    .storage
+                    .and_then(|s| eframe::get_value::<morph_options::MorphOptions>(s, "morph_options"))
+                {
+                    rec.options = opts;
+                }
+                rec
+            },
             preview_image: None,
             #[cfg(not(target_arch = "wasm32"))]
             stroke_count: 0,

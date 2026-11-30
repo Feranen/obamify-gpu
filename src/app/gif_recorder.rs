@@ -13,7 +13,7 @@ use color_quant::NeuQuant;
 use crate::app::SeedColor;
 use crate::{
     ObamifyApp,
-    app::morph_sim::TOTAL_STEPS,
+    app::{morph_options::MorphOptions, morph_sim::TOTAL_STEPS},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -492,6 +492,9 @@ pub struct GifRecorder {
     /// How long a whole morph lasts, in seconds. One slider drives both the live preview speed
     /// and the length of an export.
     pub morph_secs: f32,
+    /// Easing and the waits before / after the morph. Shared by the live preview and exports,
+    /// so a saved video has the same timing as what is on screen.
+    pub options: MorphOptions,
 
     // ---- native: ffmpeg export
     /// Is the export pop-up open?
@@ -542,6 +545,7 @@ impl GifRecorder {
             inflight: VecDeque::new(),
             pool: Vec::new(),
             morph_secs: MORPH_DEFAULT_SECONDS,
+            options: MorphOptions::default(),
             #[cfg(not(target_arch = "wasm32"))]
             export_dialog_open: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -592,16 +596,20 @@ impl GifRecorder {
         }
     }
 
-    /// The export lasts exactly `morph_secs`, the same as the baked preview.
+    /// The export lasts exactly as long as the preview timeline: the wait before, `morph_secs`
+    /// and the wait after.
     pub fn target_frames(&self) -> u32 {
-        ((self.morph_secs.max(0.05) as f64 * self.fps()).round() as u32).max(2)
+        let total = self.options.total_secs(self.morph_secs.max(0.05) as f64);
+        ((total * self.fps()).round() as u32).max(2)
     }
 
     /// Fractional physics step of the baked morph shown by export frame `frame`: frame `f`
     /// is at time `f / fps`, and the preview shows that same moment at the same time.
     pub fn step_position(&self, frame: u32) -> f64 {
-        let t = frame as f64 / self.fps() / self.morph_secs.max(0.05) as f64;
-        t.clamp(0.0, 1.0) * TOTAL_STEPS as f64
+        let time = frame as f64 / self.fps();
+        self.options
+            .progress_at(time, self.morph_secs.max(0.05) as f64)
+            * TOTAL_STEPS as f64
     }
 
     /// (frames written, frames wanted) for the progress text

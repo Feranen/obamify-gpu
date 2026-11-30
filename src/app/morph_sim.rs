@@ -910,8 +910,10 @@ pub struct Playback {
     /// false on the first frame of a run, which does not advance the clock
     started: bool,
     idle: bool,
-    /// seconds of the animation shown so far
+    /// seconds of the timeline shown so far (wait before + morph + wait after)
     elapsed: f64,
+    /// physics step last drawn, so holds (and stalls) do not re-upload the same frame
+    last_step: Option<f64>,
     /// Bakes in progress, one per direction. Switching direction pauses one and resumes the
     /// other: nothing is thrown away until it is finished or the morph itself changes.
     jobs: [Option<BakeJob>; 2],
@@ -926,6 +928,7 @@ impl Playback {
             started: false,
             idle: false,
             elapsed: 0.0,
+            last_step: None,
             jobs: [None, None],
         }
     }
@@ -936,6 +939,11 @@ impl ObamifyApp {
     /// instant and always takes exactly `morph_secs`.
     pub(crate) fn restart_morph(&mut self) {
         self.play.restart = true;
+    }
+
+    /// Seconds into the timeline (wait before + morph + wait after) the preview is at.
+    pub(crate) fn playhead_secs(&self) -> f64 {
+        self.play.elapsed
     }
 
     /// Progress (0..1) of the bake in progress in the current direction, if any.
@@ -1053,14 +1061,15 @@ impl ObamifyApp {
 
     /// Advances the live preview by `dt` seconds of real time.
     ///
-    /// The whole morph is simulated once, a slice per frame, and then only played back: the
-    /// position on screen is `elapsed / morph_secs` through the recording, so the morph lasts
-    /// exactly `morph_secs` every time, whatever the frame rate, and replaying costs nothing.
+    /// The whole morph is simulated once, a slice per frame, and then only played back. The
+    /// timeline is: hold the first frame for `delay_before`, play the recording over exactly
+    /// `morph_secs` (shaped by the chosen easing), then hold the last frame for `delay_after`.
+    /// Replaying costs nothing, whatever the frame rate.
     ///
     /// Playback does not wait for the bake to finish: it starts as soon as the first frames
     /// exist and simply never runs ahead of what is recorded (it slows to the bake's pace if
-    /// the bake is the slower of the two). Switching direction mid-bake keeps the progress of
-    /// both directions.
+    /// the bake is the slower of the two; the wait before the morph gives it a head start).
+    /// Switching direction mid-bake keeps the progress of both directions.
     pub(crate) fn advance_morph(&mut self, dt: f32) -> Draw {
         let reverse = self.reverse;
         if self.play.restart || self.play.stamp != self.sim.stamp || self.play.reverse != reverse {
@@ -1070,6 +1079,7 @@ impl ObamifyApp {
             self.play.started = false;
             self.play.idle = false;
             self.play.elapsed = 0.0;
+            self.play.last_step = None;
         }
         if self.play.idle {
             return Draw::Idle;
@@ -1077,37 +1087,63 @@ impl ObamifyApp {
 
         let total = TOTAL_STEPS as f64;
         let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
+        let opts = self.gif_recorder.options;
+        let end = opts.total_secs(secs);
         let dt = dt.max(0.0) as f64;
+        // physics step shown `time` seconds into the timeline
+        let step_at = |time: f64| opts.progress_at(time, secs) * total;
 
         // Bake some more. When playback is about to run out of recorded frames the bake gets
-        // the bigger time slice; while it is comfortably ahead the slice stays small.
+        // the bigger time slice; while it is comfortably ahead (or the first frame is being
+        // held) the slice stays small.
         let (reach, complete) = self.playable(reverse);
         if !complete {
-            let waiting = self.play.elapsed + 2.0 * dt >= reach / total * secs;
+            let waiting = step_at(self.play.elapsed + 2.0 * dt) >= reach;
             self.pump_bake(reverse, waiting);
         }
         let (reach, complete) = self.playable(reverse);
 
         if self.play.started {
-            // never run ahead of the recording
-            let limit = reach / total * secs;
-            self.play.elapsed = (self.play.elapsed + dt).min(limit);
+            let next = (self.play.elapsed + dt).min(end);
+            self.play.elapsed = if complete || step_at(next) <= reach {
+                next
+            } else {
+                // never run ahead of the recording: advance to the last recorded moment
+                let (mut lo, mut hi) = (self.play.elapsed, next);
+                for _ in 0..24 {
+                    let mid = 0.5 * (lo + hi);
+                    if step_at(mid) <= reach {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
         } else {
             // first frame of this run is exactly the start
             self.play.started = true;
             self.play.elapsed = 0.0;
         }
 
-        let t = (self.play.elapsed / secs).clamp(0.0, 1.0);
-        let step = (t * total).min(reach);
-        if !self.sample_playing(reverse, step) {
-            return Draw::Seeds;
-        }
-        if complete && t >= 1.0 {
+        let step = step_at(self.play.elapsed).min(reach);
+        let draw = if self.play.last_step == Some(step) {
+            // holding (or waiting for the bake): the texture already shows this frame
+            Draw::Idle
+        } else {
+            if !self.sample_playing(reverse, step) {
+                return Draw::Seeds;
+            }
+            self.play.last_step = Some(step);
+            Draw::Blend
+        };
+        if complete && self.play.elapsed >= end {
             // finished: keep the end state, then stop uploading
-            self.seeds.copy_from_slice(&self.render_seeds);
+            if self.sample_playing(reverse, step) {
+                self.seeds.copy_from_slice(&self.render_seeds);
+            }
             self.play.idle = true;
         }
-        Draw::Blend
+        draw
     }
 }

@@ -15,6 +15,7 @@ revolutionary new technology that turns any image into obama
 |-----------------------|-------------------------------------------------------------------------------------------------|
 | resolution            | How many cells the images will be divided into. Higher resolution will capture more high frequency details. |
 | morph length          | Exact duration of the whole morph, in the app and in exported video/GIF. The morph is simulated once ("baked"), so changing this or pressing play again never re-simulates. |
+| morph options         | Opens the *morph options* window: **easing** of the morph (linear, smoothstep, sine/quad/cubic/quart/quint/expo/circ/bounce, each in / out / in-out), **delay before** (the first frame is held this long before the morph starts) and **delay after** (the last frame is held this long after it ends). The curve preview shows the whole timeline. Delays are added on top of *morph length*, and exports include them. Settings are remembered between runs. |
 | proximity importance  | How much the algorithm changes the original image to make it look like the target image. Increase this if you want a more subtle transformation. |
 | algorithm             | The algorithm used to calculate the assignment of each pixel. Optimal will find the mathematically optimal solution, but is extremely slow for high resolutions. |
 
