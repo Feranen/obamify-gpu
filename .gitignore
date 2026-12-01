@@ -17,3 +17,5 @@ target_wasm
 .lycheecache
 
 .vscode/*
+
+obamify_data

@@ -1,6 +1,31 @@
 #![warn(clippy::all, rust_2018_idioms)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
+/// Where presets and settings are kept: `obamify_data/app.ron` next to the executable, so the
+/// whole app can be moved around (or run from a USB stick) and takes its presets with it.
+/// Presets saved by older versions in the system data folder are copied over once.
+/// Returns `None` (-> the system data folder, as before) if the folder is not writable.
+#[cfg(not(target_arch = "wasm32"))]
+fn portable_storage_path(app_id: &str) -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("obamify_data");
+    std::fs::create_dir_all(&dir).ok()?;
+
+    // is it really writable? (e.g. not true inside "Program Files")
+    let probe = dir.join(".write_test");
+    std::fs::write(&probe, b"ok").ok()?;
+    std::fs::remove_file(&probe).ok();
+
+    let file = dir.join("app.ron");
+    if !file.exists() {
+        if let Some(old) = eframe::storage_dir(app_id).map(|d| d.join("app.ron")) {
+            if old.exists() {
+                std::fs::copy(&old, &file).ok();
+            }
+        }
+    }
+    Some(file)
+}
+
 // When compiling natively:
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
@@ -15,6 +40,7 @@ fn main() -> eframe::Result {
                 eframe::icon_data::from_png_bytes(&include_bytes!("../assets/icon128.png")[..])
                     .expect("Failed to load icon"),
             ),
+        persistence_path: portable_storage_path("obamify_gpu"),
         ..Default::default()
     };
     eframe::run_native(
