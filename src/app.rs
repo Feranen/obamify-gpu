@@ -4,6 +4,7 @@ mod gui;
 mod morph_options;
 mod morph_sim;
 mod preset;
+mod theme;
 
 #[cfg(target_arch = "wasm32")]
 pub use crate::app::calculate::worker::worker_entry;
@@ -278,6 +279,7 @@ impl ObamifyApp {
             .clone();
         let device = &rs.device;
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx);
 
         // get all folders in ../presets
         let presets: Vec<Preset> = if let Some(storage) = cc.storage {

@@ -353,7 +353,7 @@ fn curve(ui: &mut egui::Ui, opts: &MorphOptions, morph_secs: f64, playhead: Opti
         .collect();
     painter.add(egui::Shape::line(
         points,
-        egui::Stroke::new(1.8, visuals.hyperlink_color),
+        egui::Stroke::new(1.8_f32, visuals.hyperlink_color),
     ));
 
     if let Some(t) = playhead {
@@ -361,7 +361,7 @@ fn curve(ui: &mut egui::Ui, opts: &MorphOptions, morph_secs: f64, playhead: Opti
         let x = to_screen(t, 0.0).x;
         painter.line_segment(
             [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
-            egui::Stroke::new(1.0, visuals.weak_text_color()),
+            egui::Stroke::new(1.0_f32, visuals.weak_text_color()),
         );
         painter.circle_filled(
             to_screen(t, opts.progress_at(t, morph_secs)),

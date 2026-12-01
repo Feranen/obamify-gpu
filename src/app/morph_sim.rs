@@ -910,6 +910,10 @@ pub struct Playback {
     /// false on the first frame of a run, which does not advance the clock
     started: bool,
     idle: bool,
+    /// playback is stopped; the picture stays where it is until resumed or seeked
+    paused: bool,
+    /// jump to this many seconds into the timeline on the next frame
+    seek: Option<f64>,
     /// seconds of the timeline shown so far (wait before + morph + wait after)
     elapsed: f64,
     /// physics step last drawn, so holds (and stalls) do not re-upload the same frame
@@ -927,6 +931,8 @@ impl Playback {
             restart: true,
             started: false,
             idle: false,
+            paused: false,
+            seek: None,
             elapsed: 0.0,
             last_step: None,
             jobs: [None, None],
@@ -939,6 +945,29 @@ impl ObamifyApp {
     /// instant and always takes exactly `morph_secs`.
     pub(crate) fn restart_morph(&mut self) {
         self.play.restart = true;
+        self.play.paused = false;
+        self.play.seek = None;
+    }
+
+    /// Stopped by the user (the picture stays where it is).
+    pub(crate) fn is_paused(&self) -> bool {
+        self.play.paused
+    }
+
+    /// The timeline played to its end and is holding the last frame.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.play.idle
+    }
+
+    pub(crate) fn set_paused(&mut self, paused: bool) {
+        self.play.paused = paused;
+    }
+
+    /// Jumps to `secs` seconds into the timeline (wait before + morph + wait after). While the
+    /// morph is still being baked the jump stops at the last recorded moment.
+    pub(crate) fn seek_secs(&mut self, secs: f64) {
+        self.play.seek = Some(secs);
+        self.play.idle = false;
     }
 
     /// Seconds into the timeline (wait before + morph + wait after) the preview is at.
@@ -1078,6 +1107,8 @@ impl ObamifyApp {
             self.play.reverse = reverse;
             self.play.started = false;
             self.play.idle = false;
+            self.play.paused = false;
+            self.play.seek = None;
             self.play.elapsed = 0.0;
             self.play.last_step = None;
         }
@@ -1089,7 +1120,8 @@ impl ObamifyApp {
         let secs = self.gif_recorder.morph_secs.max(0.05) as f64;
         let opts = self.gif_recorder.options;
         let end = opts.total_secs(secs);
-        let dt = dt.max(0.0) as f64;
+        // while stopped the clock does not move
+        let dt = if self.play.paused { 0.0 } else { dt.max(0.0) as f64 };
         // physics step shown `time` seconds into the timeline
         let step_at = |time: f64| opts.progress_at(time, secs) * total;
 
@@ -1102,6 +1134,28 @@ impl ObamifyApp {
             self.pump_bake(reverse, waiting);
         }
         let (reach, complete) = self.playable(reverse);
+
+        // a jump requested from the timeline: never past what is recorded
+        if let Some(target) = self.play.seek.take() {
+            let target = target.clamp(0.0, end);
+            let allowed = if complete || step_at(target) <= reach {
+                target
+            } else {
+                let (mut lo, mut hi) = (0.0, target);
+                for _ in 0..24 {
+                    let mid = 0.5 * (lo + hi);
+                    if step_at(mid) <= reach {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
+            self.play.started = true;
+            self.play.elapsed = allowed;
+            self.play.last_step = None; // draw it even if the step happens to match
+        }
 
         if self.play.started {
             let next = (self.play.elapsed + dt).min(end);
